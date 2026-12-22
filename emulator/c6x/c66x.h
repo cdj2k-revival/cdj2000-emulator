@@ -106,6 +106,94 @@ void c66x_watch_writes(c66x_core *c, uint32_t lo, uint32_t hi,
  * decoded instructions there. Stores made by the core itself need no call. */
 void c66x_invalidate(c66x_core *c, uint32_t addr, uint32_t len);
 
+/* Local change (cdj2000-emulator, 12.12.2026): a program-cache watch on
+ * [lo, hi], by 32-byte lines (one fetch packet). FIRST: the core fetched the
+ * line for the first time since a host master changed it (addr = the fetch,
+ * pc = the packet). PREFETCH lines after a fetched one count as fetched too,
+ * marked prefetched: the fetch stages run up to that many packets ahead of a
+ * branch. STALE: a host master (c66x_invalidate) changed bytes of a line the
+ * core had fetched (addr = the store; cycle and pc of the fetch). A store of
+ * the bytes already there is not one. One core per process. */
+enum { C66X_FETCH_FIRST = 0, C66X_FETCH_STALE = 1 };
+typedef void (*c66x_fetch_fn)(c66x_core *c, void *opaque, int event,
+                              uint32_t addr, uint32_t line, uint64_t cycle,
+                              uint32_t pc, int prefetched);
+void c66x_watch_fetches(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned prefetch, c66x_fetch_fn fn, void *opaque);
+
+/* Local change (cdj2000-emulator, 12.12.2026): memory wait states. Each load
+ * from [lo, hi] freezes the pipeline for rd cycles, each store for wr (an
+ * LDDW / STDW is one access), as an external memory interface does; the
+ * stall lands at the next cycle boundary, so only time moves, never an
+ * architectural result. rd = wr = 0 turns it off (the default). Compiled
+ * (JIT) code is not charged. One core per process. */
+void c66x_set_mem_stall(c66x_core *c, uint32_t lo, uint32_t hi,
+                        unsigned rd, unsigned wr);
+typedef struct c66x_mem_stall_stats {
+    uint64_t reads, writes, cycles;
+} c66x_mem_stall_stats;
+void c66x_get_mem_stall(const c66x_core *c, c66x_mem_stall_stats *out);
+
+/* Local change (cdj2000-emulator, 22.12.2026): wait states worked out per
+ * access. fn returns the cycles for one load (write 0) or store from or to
+ * [lo, hi], in place of the constants of c66x_set_mem_stall. NULL: off. */
+typedef unsigned (*c66x_mem_wait_fn)(void *opaque, uint32_t addr, int write);
+void c66x_set_mem_wait(c66x_core *c, uint32_t lo, uint32_t hi,
+                       c66x_mem_wait_fn fn, void *opaque);
+/* Freeze the pipeline n more cycles at the next cycle boundary: another bus
+ * master took the core's memory. */
+void c66x_add_stall(c66x_core *c, uint64_t n);
+
+/* Local change (cdj2000-emulator, 22.12.2026): the C672x's level-1 program
+ * cache, 32 KB direct mapped in lines of 32 bytes, one fetch packet
+ * (SPRS268E 2.5). Entering a fetch packet looks up its line and the ahead
+ * lines after it, which the fetch stages hold by then (1..4; at least 1, for
+ * an execute packet over two lines). A line that is not there is filled, and
+ * the pipeline freezes for the cycles fill returns (SPRU733A 4.4.3.1: results
+ * stay the same, only later). victim is the line it replaces, 0 if none.
+ * stale = 1: a line runs the words it was filled with, whatever is stored
+ * there later, until it is replaced or c66x_l1p_invalidate drops it. fill
+ * NULL: off (the default). Compiled (JIT) code is not looked up. One core per
+ * process. */
+#define C66X_L1P_LINES 1024
+typedef unsigned (*c66x_l1p_fill_fn)(void *opaque, uint32_t line, uint32_t victim);
+void c66x_set_l1p(c66x_core *c, unsigned ahead, int stale,
+                  c66x_l1p_fill_fn fill, void *opaque);
+void c66x_l1p_invalidate(c66x_core *c, uint32_t addr, uint32_t len);   /* len 0: all */
+typedef struct c66x_l1p_stats {
+    uint64_t fetches;           /* fetch packets entered */
+    uint64_t fills, cycles;
+    uint64_t stale;             /* ... entered while memory held other words */
+} c66x_l1p_stats;
+void c66x_get_l1p(const c66x_core *c, c66x_l1p_stats *out);
+
+/* Local change (cdj2000-emulator, 12.12.2026): by default a maskable
+ * interrupt waits until five packets have passed since the last branch
+ * (SPRU732 5.5.2). on = 1 takes it as soon as no branch is in flight
+ * (SPRU733A 5.4.2: "taken as soon as pending branches are completed"). The
+ * CDJ-2000's DSP polls a dMAX copy's completion in a loop whose branches
+ * leave fewer than five free packets between them; on the deck the
+ * completion interrupt does come, so a model where the copy takes time
+ * needs this. One core per process. */
+void c66x_irq_after_branch(c66x_core *c, int on);
+
+/* Local change (cdj2000-emulator, 12.12.2026): write-port conflicts. Each
+ * functional unit writes its side's register file through one port; two
+ * instructions whose results land through one port in the same cycle (a
+ * multi-cycle result and a later single-cycle one, say), or two that land in
+ * one register, are a conflict the silicon does not define. Off by default;
+ * on, each is counted and the first 32 distinct packet pairs are logged on
+ * stderr. Load data (its own path) and the results of compiled code are not
+ * checked. One core per process. */
+void     c66x_check_write_ports(c66x_core *c, int on);
+uint64_t c66x_write_port_conflicts(const c66x_core *c);
+
+/* Local change (cdj2000-emulator, 12.12.2026): a probe at an execute packet.
+ * fn runs before the packet that starts at pc, which then executes as
+ * usual (a hook replaces it); up to 8, one core per process. */
+void c66x_probe_pc(c66x_core *c, uint32_t pc,
+                   void (*fn)(c66x_core *c, void *opaque), void *opaque);
+
 /* Busy-wait skipping. The app has no IDLE instruction: its main loop (head
  * 0x80076F00) polls. Declare the head; when one complete head-to-head
  * iteration stored nothing outside [stack_lo, stack_hi), touched no bus

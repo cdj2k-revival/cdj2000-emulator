@@ -399,6 +399,10 @@ def link_hub_args(spec: str | None, model: str = "cdj2000-ethernet") -> list[str
     return ["-netdev", netdev, "-net", f"nic,model={model},netdev=djlink"]
 
 
+class BoardEnded(Exception):
+    """QEMU is gone before the run's end."""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seconds", type=int, default=150,
@@ -634,6 +638,12 @@ def main() -> int:
         parser.error("--trace and --poke both need the gdb stub; run them "
                      "in separate runs")
 
+    # RUNNING.md, "Faster, repeatable runs": the boards' link in shared memory, the DSP core and the USB image on MAIN's thread
+    cosim_shm = None
+    if args.cosim and os.environ.get("CDJ_COSIM_FAST", "0") != "0":
+        cosim_shm = str(TEMP / f"vm-cosim-{PORT}.shm")
+        os.environ.setdefault("CDJ_C6727_SYNC", "1")
+        os.environ.setdefault("CDJ_USB_SYNC", "1")
     env = qemu_environment()
     for rate, variable in ((args.sd_read_bps, "CDJ_SD_READ_BPS"),
                            (args.usb_read_bps, "CDJ_USB_READ_BPS")):
@@ -648,7 +658,9 @@ def main() -> int:
         env = dict(env, CDJ_COSIM=str(PORT + 5),
                    CDJ_COSIM_QUANTUM_US=str(args.cosim_quantum_us))
         print(f"# cosim: one guest time, link on {PORT + 5}, latency "
-              f"{args.cosim_quantum_us} us, MAIN -icount shift={args.cosim_shift}")
+              f"{args.cosim_quantum_us} us, MAIN -icount shift={args.cosim_shift}"
+              + (f", CDJ_ICOUNT_MIPS={env['CDJ_ICOUNT_MIPS']}"
+                 if "CDJ_ICOUNT_MIPS" in env else ""))
     # The fixed names are what RUNNING.md and the notes refer to.  A run on a
     # non-default CDJ_LINK_PORT is a second machine beside the first, and it
     # must not delete or share the first one's logs.
@@ -772,6 +784,7 @@ def main() -> int:
                  # the board's own 300 ms never spans one.
                  CDJ_PANEL_HOLD_MS=os.environ.get("CDJ_PANEL_HOLD_MS", "3300"),
                  CDJ_PANEL_KEYS=keys,
+                 CDJ_COSIM_SHM=cosim_shm or "",
                  CDJ_PANEL_FRAME=os.environ.get(
                      "CDJ_PANEL_FRAME",
                      "00000000000000000000000000000000000400000000"
@@ -832,8 +845,18 @@ def main() -> int:
     if dense:
         dense.start()
     try:
-        time.sleep(3)
-        mon = socket.create_connection(("127.0.0.1", PORT + 1), timeout=5)
+        # Without --cosim MAIN runs from here on, and the GUI has always come 3 s after it.  With it MAIN is paused
+        # until the GUI connects, so the monitor's port is all there is to wait for.
+        time.sleep(0 if args.cosim else 3)
+        give_up = time.monotonic() + 5
+        while True:
+            try:
+                mon = socket.create_connection(("127.0.0.1", PORT + 1), timeout=5)
+                break
+            except OSError:
+                if time.monotonic() > give_up:
+                    raise
+                time.sleep(0.05)
         mon.settimeout(1.0)
 
         if args.poke:
@@ -883,6 +906,7 @@ def main() -> int:
                 "--env", f"BFIN_MAIN_LINK=127.0.0.1:{PORT}",
                 *(["--env", f"BFIN_COSIM=127.0.0.1:{PORT + 5}",
                    "--env", f"BFIN_COSIM_QUANTUM_US={args.cosim_quantum_us}",
+                   *(["--env", f"BFIN_COSIM_SHM={cosim_shm}"] if cosim_shm else []),
                    # The 200-byte reads are the GUI draining the line after
                    # each record (0xb7ef40: it re-arms while bytes keep
                    # coming and stops when the DMA count stands still).  A
@@ -1011,6 +1035,8 @@ def main() -> int:
         print((output or "").strip()[-800:])
 
         stop_pokes.set()
+        if board.poll() is not None:
+            raise BoardEnded
         watch = WATCH + [("poked", address, "xp /1wx %#x" % address)
                          for address, _ in args.poke]
         extra = []
@@ -1094,6 +1120,9 @@ def main() -> int:
                 print(f"# pmemsave failed: {staging} was not written")
         mon.sendall(b"quit\n")
         time.sleep(1.5)
+    except BoardEnded:
+        print("\n# MAIN ended by itself (a power cut, CDJ_FLASH_CUT, or a "
+              "crash): nothing to read back")
     finally:
         stop_pokes.set()
         stop_frames.set()

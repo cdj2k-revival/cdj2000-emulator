@@ -14,6 +14,14 @@ licence of each.
 | `qemu-sh-tmu-catch-up.patch` | QEMU 11.x, after the TMU reset patch | `scripts/build-qemu-sh4.sh` |
 | `qemu-main-loop-macos-hires.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `qemu-usb-hub-high-speed.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-advance.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-odd-fetch-address-error.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-mips.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-notify-expired.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-icount-mips-round.patch` | QEMU 11.x, after the MIPS patch | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-delay-slot-irq.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
+| `qemu-sh4-mem-timing.patch` | QEMU 11.x, after the TCG fast paths | `scripts/build-qemu-sh4.sh` |
+| `qemu-pflash-cfi02-faults.patch` | QEMU 11.x | `scripts/build-qemu-sh4.sh` |
 | `01-gdb-17.2-bfin-parallel-dsp32alu.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 | `02-gdb-17.2-bfin-cdj2000-board.patch` | GDB 17.2 | `scripts/build-bfin-sim.sh` |
 
@@ -154,6 +162,47 @@ modelled; packets reach the device by address as before, and
 and port. The property defaults to off, so every existing command line gets
 the same hub as before.
 
+`qemu-icount-mips.patch` lets `-icount shift=N` take any instruction rate:
+with `CDJ_ICOUNT_MIPS=R` in QEMU's environment an instruction is
+1,000,000 / R ps of guest time (`icount_to_ns`, and `icount_round` for the
+budget to the next timer) instead of 2^N ns, so MAIN can run at the deck's
+rate rather than at 250 or 125 MIPS (RUNNING.md, "SH-4 at deck speed"). Only a
+fixed shift takes it (`shift=auto` adapts the shift itself); a value outside
+1..1,000,000 stops QEMU. Unset, nothing changes.
+`tests/test_qemu_sh4_irq_timer.py` times a counter loop against TMU0: 250.0,
+162.0 and 216.5 million instructions a guest second for unset, 162 and 216.5.
+
+`qemu-icount-mips-round.patch` corrects that budget: it was rounded up from the
+current time in whole ns, not from the instruction count, so a deadline came an
+instruction late or not depending on where the budgets before it had ended, and
+those ends are the host's (a co-simulation step, a timer on the host's clock).
+At 1000 / 2^N MIPS a time is always whole and nothing changes. The same test
+file compares an interrupt's instruction with and without another timer just
+before it, at 173 MIPS.
+
+`qemu-sh4-delay-slot-irq.patch`: an interrupt that came in a branch's delay
+slot was declined, as it must be, and then not looked at again until something
+left the chained blocks: under `-icount` the end of the budget, up to 65535
+instructions later and with `--cosim` at a place the host picks. Some 950 a
+guest second came late that way. The slot's block now goes back to the loop,
+and the interrupt is taken right after it. The same test file covers it.
+
+`qemu-icount-notify-expired.patch`: under `-icount` the vCPU thread runs the
+virtual clock's timers itself, and before each of them it also woke every other
+timer list's owner, the main loop included, which then wanted the BQL the vCPU
+thread was holding. Now only a list with an expired timer is woken. The timers
+and their times are the same.
+
+`qemu-sh4-mem-timing.patch` gives a memory access of MAIN the time the SH7764
+spends on it (`target/sh4/cdj-mem.c`; RUNNING.md, "Memory waits"). It is off
+unless `CDJ_MAIN_MEM=1` or `CDJ_MAIN_MEM_LOG` is set, and it needs `-icount`:
+the translator then calls a helper after every load and store and for every
+32-byte line of code, the helper looks the line up in the tags of the two
+caches, and a wait is taken from the vCPU's instruction budget, as if that many
+instructions had run. Off, the translated code is the same as without the patch.
+`tests/test_qemu_sh4_mem_timing.py` times one loop per kind of access against
+TMU0 and against the bus cycles counted by hand.
+
 ### What each one costs
 
 Without (3) the CDJ's RTOS never survives its first timer tick. Its interrupt
@@ -209,6 +258,47 @@ ported either. A `rts` predictor (guess the PR the TB was translated with) was
 tried and dropped: MAIN's hot `strlen` (`0x04388e48`) and `strncmp`
 (`0x04388500`) are first translated under boot-time callers and mispredicted
 342 M times.
+
+---
+
+## `qemu-icount-advance.patch`: a vCPU stall in guest time
+
+Exports `icount_advance(ns)`: under `-icount` it raises the clock's bias by
+`ns` while no instruction runs, the same step `icount_start_warp_timer()`
+takes for an idle vCPU under `sleep=off`, so `QEMU_CLOCK_VIRTUAL` stays
+monotonic and the timers that fall due meanwhile fire, in order, right after.
+The board's stress mode (`CDJ_MAIN_STALL`, RUNNING.md "Stress mode") calls it
+from a virtual-clock timer to take the CPU away from MAIN for a while, as a
+busy bus does on the deck. Nothing calls it unless that is set.
+
+---
+
+## `qemu-sh4-odd-fetch-address-error.patch` — a jump to an odd address
+
+On the SH-4 an instruction fetch from an odd address is an address error: the
+read kind, `EXPEVT` 0x0E0, with the address in `TEA`, taken before anything is
+fetched, so `SPC` is that address too. QEMU never checked: the translator
+fetched the misaligned halfword and ran it, and the exception was whatever
+that halfword did: a firmware crash showed `EXPEVT` 0x100 (a data
+write address error) where a real deck records 0x0E0. The patch raises 0x0E0
+at the start of the translation block, the only place the PC can be odd,
+with `TEA` set from the PC. `tests/test_qemu_sh4_address_error.py` jumps to
+an odd ROM address with no firmware: without the patch the halfword there,
+0x0900, is an illegal instruction (0x180); with it the handler reads 0x0E0,
+and `TEA` and `SPC` hold the odd address. It is made against a tree with
+the patches above applied (`translate.c` carries the TCG fast paths).
+
+---
+
+## `qemu-pflash-cfi02-faults.patch`: a flash chip that is slow, fails or loses its power
+
+QEMU's AMD flash erases a sector in half a millisecond, programs a word in no
+time and always succeeds. The `CDJ_FLASH_*` switches ("Hardware that fails at
+power-on" in `RUNNING.md`) give it the data sheet's times, a worn area that
+hangs or ends with DQ5, bits that read back unstable, and a power cut in the
+middle of an erase or a program whose half-done sector is written to a file for
+the next cold boot. With none of them set the model runs QEMU's own code.
+`tests/test_flash_faults.py` drives the chip over qtest, without firmware.
 
 ---
 
@@ -657,3 +747,33 @@ still have it.
     `BFIN_STATS` prints a `STATS mem` line with the counters. Off by default, and then it costs one test per access.
     Not modelled: SDRAM refresh and banks, DMA taking the bus, the write buffer, dirty evictions, the guest's cache
     flush and invalidate instructions.
+
+19. `19-gdb-17.2-ppi-scanout.patch`: `BFIN_PPI_SCANOUT=1` sends the display DMA's rows at the panel's pace, the
+    frame period over Y_COUNT rows, instead of back to back at the end of the period, so a published frame is what
+    the panel scanned and not the buffer at one instant. At the end of each frame the rows are read again from
+    where they came from, and a `ppi scanout: frame N torn` line says how many the core wrote after their scan
+    (a frame the deck shows half old and half new), and `scanned over X ms` lines show the rows really were spread over
+    the frame; `BFIN_PPI_SCANOUT_TEAR=N` forces a torn frame as a positive control. Off by default; paced time bases only; `BFIN_PPI_DMA_DELAY`
+    still overrides it. See RUNNING.md, "What the glass shows while the GUI draws".
+
+20. `34-gdb-17.2-cosim-shared-memory.patch`: `BFIN_COSIM_SHM=<path>` maps the memory MAIN shares
+    (`emulator/qemu/cdj_cosim_shm.h`; the patch carries a copy, `tests/test_cosim_shm.py` keeps them equal) and puts
+    the messages of patch 14 there, leaving the socket to wake a board that sleeps. The same messages at the same
+    guest times, so the same run. Off by default. See RUNNING.md, "Faster, repeatable runs".
+
+21. `35-gdb-17.2-cosim-parked-step.patch`: a parked core stays parked across the co-simulation's steps until its next
+    event. A step used to end an IDLE early, at whatever guest time the two hosts' schedules put it (the PLL relock
+    at boot, 5 ms, was over after 50 us), so two runs of one input were not the same.
+    `tests/test_cosim_parked_step.py`, without firmware. Without `BFIN_COSIM` nothing changes.
+
+22. `20-gdb-17.2-cfi-faults.patch`: `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`, `BFIN_CFI_ERASE_FAIL`,
+    `BFIN_CFI_PROGRAM_FAIL` and `BFIN_CFI_CUT` do for the GUI's flash what `qemu-pflash-cfi02-faults.patch` does
+    for MAIN's (`sim/common/dv-cfi.c`). Off by default: every operation then ends at once, as before.
+    `tests/test_bfin_flash_faults.py` runs a small guest against it.
+
+23. `36-gdb-17.2-cosim-board-reset.patch`: the GUI board's reset line under co-simulation, message type 5 (RESET) of
+    `emulator/qemu/cdj2000_cosim.c`, sent by MAIN with `CDJ_GUI_RESET=1`. While the line is low the board executes
+    nothing and only keeps time with MAIN; when MAIN lets it go the simulator starts itself anew (`execvp` with the same
+    arguments), so every register and memory is as at power-on, while the guest time, the socket, the memory of
+    patch 34 and the flash's contents go on. The boot code is the ELF the run was started with, also when the firmware has rewritten the flash
+    since. An older simulator ignores the message. See RUNNING.md, "The GUI board's reset line".

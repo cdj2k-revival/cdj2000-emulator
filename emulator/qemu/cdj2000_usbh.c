@@ -17,17 +17,22 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
 #include "hw/sh4/sh.h"
 #include "hw/usb/usb.h"
+#include "qemu/aio.h"
+#include "qemu/main-loop.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/system.h"
 
 #include "cdj2000_input.h"
 #include "cdj2000_media_rate.h"
 #include "cdj2000_usbh.h"
+#include "cdj_c6727.h"              /* cdj_add_exit_report() */
 
 /* Register offsets, manual table 21.2. */
 #define R_SYSCFG        0x00
@@ -173,6 +178,7 @@ typedef struct CdjUsbhPipe {
     GByteArray *tx;                 /* written by the CPU or the DMAC */
     unsigned tx_pos;
     bool tx_valid;                  /* BVAL: the buffer may go on the wire */
+    bool tx_dma;                    /* DMA-filled, not whole packets: full ones go */
     int64_t tx_hold_until;          /* a DMA-filled buffer waits for the schedule */
     bool stopped;                   /* no more IN tokens until PID is rewritten */
     uint32_t in_total;              /* DCP: data-stage bytes since the SETUP */
@@ -188,6 +194,9 @@ typedef struct CdjUsbhPipe {
     bool held;
     int64_t held_until;
     int64_t held_ns;
+    /* CDJ_USB_HALT: the CSW the device sent while the pipe answered STALL. */
+    bool halt_csw;
+    uint8_t halt_buf[13];
     uint8_t pkt_buf[PKT_BUF_SIZE];
 } CdjUsbhPipe;
 
@@ -199,6 +208,47 @@ typedef struct CdjUsbhDma {
     uint32_t moved;
     unsigned channel;
 } CdjUsbhDma;
+
+/*
+ * Stress mode's faults on the stick's bulk-only transport, each one in EVERY
+ * (on average) of what it applies to, drawn from a stream of its own:
+ *
+ *   CDJ_USB_NAK=EVERY         a bulk IN token is NAKed; the module retries it
+ *                             a frame later, as the hardware does;
+ *   CDJ_USB_HALT=EVERY        a CSW is answered with a STALL; the device's CSW
+ *                             goes to the first IN on that pipe after the
+ *                             driver has cleared the halt (BOT 5.3.3), or is
+ *                             dropped when a new CBW goes out first;
+ *   CDJ_USB_SHORT=EVERY       a READ(10) of two blocks or more goes to the
+ *                             device one block shorter: the device pads the
+ *                             last block and its CSW has a residue of 512 (BOT
+ *                             case 4, Hi > Di);
+ *   CDJ_USB_READ_ERROR=EVERY  a READ(10) goes to the device with an LBA past
+ *                             any stick's end: it fails it (padding, CSW
+ *                             status 1), and the REQUEST SENSE that follows
+ *                             answers MEDIUM ERROR, UNRECOVERED READ ERROR
+ *                             (03/11/00) instead of the device's 05/21/00.
+ *
+ * The SCSI side stays QEMU's usb-storage: only a CBW on its way out and a
+ * sense on its way in are changed.  All off by default, and off changes
+ * nothing.  CDJ_REPORT=1 counts each at exit.
+ */
+enum { FAULT_NAK, FAULT_HALT, FAULT_SHORT, FAULT_READ_ERROR, NR_FAULTS };
+
+static const char *const fault_knob[NR_FAULTS] = {
+    "CDJ_USB_NAK", "CDJ_USB_HALT", "CDJ_USB_SHORT", "CDJ_USB_READ_ERROR",
+};
+
+typedef struct CdjUsbhFaults {
+    bool on;
+    uint64_t every[NR_FAULTS];
+    CdjStressRng rng[NR_FAULTS];
+    uint64_t count[NR_FAULTS];
+    uint64_t csw_after_halt, halt_dropped, sense;
+    bool sense_due;                 /* the next CBW may be the REQUEST SENSE */
+    bool sense_patch;               /* its data is the sense to change */
+    Notifier exit;
+} CdjUsbhFaults;
 
 #define TYPE_CDJ_USBH "cdj2000-usbh"
 OBJECT_DECLARE_SIMPLE_TYPE(CdjUsbhState, CDJ_USBH)
@@ -230,11 +280,34 @@ struct CdjUsbhState {
     bool reset_done;                /* USBRST has been through 1 and back */
     bool setup_pending;
     uint64_t packet_id;
+    bool sync;                          /* CDJ_USB_SYNC */
     bool trace;
     bool trace_scsi;                    /* CDJ_USBH_TRACE=scsi */
     bool trace_on_write;                /* =scsi+write: full trace after a WRITE */
     unsigned trace_left;                /* lines of that full trace still to go */
     CdjMediaRate rate;                  /* CDJ_USB_READ_BPS, CDJ_READ_LOG */
+    CdjUsbhFaults fault;
+    /*
+     * CDJ_USB_XFER_LOG=1: one line per mass-storage command, from its CBW
+     * on the wire to its CSW in the buffer, with the guest code that wrote
+     * the CBW (`armed`, taken at the CPU's FIFO write); a table per task at
+     * exit.  Bulk-only runs one command at a time, so one record is open.
+     */
+    bool xfer_log;
+    CdjCaller armed;
+    struct {
+        bool open;
+        CdjCaller who;
+        uint8_t op;
+        uint32_t lba, blocks, len;
+        int64_t start, held;
+    } xfer;
+    struct {
+        char task[41];
+        uint64_t commands, bytes;
+        int64_t busy, held;
+    } xfer_task[32];
+    Notifier xfer_exit;
 
     CdjUsbhDmaDone dma_done;
     void *dma_opaque;
@@ -397,11 +470,23 @@ static void pipe_tx_clear(CdjUsbhPipe *p)
     g_byte_array_set_size(p->tx, 0);
     p->tx_pos = 0;
     p->tx_valid = false;
+    p->tx_dma = false;
 }
 
 static void pipe_set_pid(CdjUsbhPipe *p, unsigned pid)
 {
     p->ctr = (p->ctr & ~PIPECTR_PID) | (pid & PIPECTR_PID);
+}
+
+/* Whether fault `f` hits now; counts it. */
+static bool cdj_usbh_fault(CdjUsbhState *s, unsigned f)
+{
+    if (!s->fault.every[f]
+        || cdj_stress_range(&s->fault.rng[f], 1, s->fault.every[f]) != 1) {
+        return false;
+    }
+    s->fault.count[f]++;
+    return true;
 }
 
 /* The FIFO port's pipe: CURPIPE of that port's select register. */
@@ -489,7 +574,21 @@ static void cdj_usbh_dma_service(CdjUsbhState *s, unsigned fifo)
             dma->memory += n;
             dma->remaining -= n;
             dma->moved += n;
-            p->tx_valid = true;
+            /*
+             * A buffer goes on the wire when it holds a whole packet, or on
+             * BVAL. A transfer that is not whole packets gets its tail by PIO
+             * (WRITE(10) of 2048 bytes: 2016 by DMA, 32 by PIO; the driver
+             * writes no BVAL, the tail fills the last packet), so until then
+             * only the whole packets go. Sending all of it after the hold
+             * put the 480-byte part on the wire alone whenever the driver
+             * wrote the tail later than a microframe: the command got no
+             * CSW, and the driver's 5 s timeout stalled all file I/O.
+             */
+            if (p->tx->len % pipe_maxp(s, p)) {
+                p->tx_dma = true;
+            } else {
+                p->tx_valid = true;
+            }
             /*
              * The DMAC is done the moment the last byte has left memory; the
              * host puts the packet on the bus only in its schedule, and the
@@ -650,6 +749,7 @@ static USBDevice *cdj_usbh_device(CdjUsbhState *s, const CdjUsbhPipe *p)
 }
 
 static void cdj_usbh_packet_done(CdjUsbhState *s, CdjUsbhPipe *p);
+static void cdj_usbh_packet_finish(CdjUsbhState *s, CdjUsbhPipe *p);
 
 static void cdj_usbh_issue(CdjUsbhState *s, CdjUsbhPipe *p, int pid,
                            unsigned len)
@@ -670,6 +770,23 @@ static void cdj_usbh_issue(CdjUsbhState *s, CdjUsbhPipe *p, int pid,
     usb_packet_setup(&p->packet, pid, ep, 0, ++s->packet_id, false, false);
     usb_packet_addbuf(&p->packet, p->pkt_buf, len);
     p->inflight = true;
+    if (pid == USB_TOKEN_IN && p->halt_csw) {
+        /* Past the cleared halt: the CSW the device sent at the STALL. */
+        p->halt_csw = false;
+        s->fault.csw_after_halt++;
+        memcpy(p->pkt_buf, p->halt_buf, sizeof(p->halt_buf));
+        p->packet.status = USB_RET_SUCCESS;
+        p->packet.actual_length = sizeof(p->halt_buf);
+        p->held_ns = 0;
+        cdj_usbh_packet_finish(s, p);
+        return;
+    }
+    if (pid == USB_TOKEN_IN && pipe_is_bulk(p)
+        && cdj_usbh_fault(s, FAULT_NAK)) {
+        p->packet.status = USB_RET_NAK;
+        cdj_usbh_packet_done(s, p);
+        return;
+    }
     if (s->trace) {
         cdj_usbh_trace(s, "pipe%u: %s addr %u ep %u len %u", p->nr,
                        pid == USB_TOKEN_SETUP ? "SETUP"
@@ -694,6 +811,16 @@ static void cdj_usbh_issue(CdjUsbhState *s, CdjUsbhPipe *p, int pid,
     }
     usb_handle_packet(dev, &p->packet);
     if (p->packet.status == USB_RET_ASYNC) {
+        /*
+         * CDJ_USB_SYNC=1: wait for the image file here, as the SD card's
+         * model does.  Otherwise the data lands at whatever guest time the
+         * host's disk is done, and two runs of one input part there.  Only
+         * for the image: a passed-through device is served elsewhere.
+         */
+        while (s->sync && p->packet.status == USB_RET_ASYNC
+               && object_dynamic_cast(OBJECT(dev), "usb-storage-dev")) {
+            aio_poll(qemu_get_aio_context(), true);
+        }
         return;
     }
     cdj_usbh_packet_done(s, p);
@@ -765,19 +892,129 @@ static bool packet_is_csw(const CdjUsbhPipe *p, unsigned actual)
 
 static void cdj_usbh_packet_finish(CdjUsbhState *s, CdjUsbhPipe *p);
 
+static const char *scsi_op_name(uint8_t op)
+{
+    switch (op) {
+    case 0x00: return "TEST-UNIT-READY";
+    case 0x03: return "REQUEST-SENSE";
+    case 0x12: return "INQUIRY";
+    case 0x1a: return "MODE-SENSE(6)";
+    case 0x1e: return "PREVENT-ALLOW";
+    case 0x23: return "READ-FORMAT-CAP";
+    case 0x25: return "READ-CAPACITY(10)";
+    case 0x28: return "READ(10)";
+    case 0x2a: return "WRITE(10)";
+    case 0x35: return "SYNC-CACHE(10)";
+    default:   return NULL;
+    }
+}
+
+/* A CBW goes on the wire: the transfer the log follows starts. */
+static void cdj_usbh_xfer_open(CdjUsbhState *s, const uint8_t *cbw)
+{
+    if (s->xfer.open) {
+        fprintf(stderr, "cdj2000-usb: xfer t=%.6f op %02x: no CSW\n",
+                s->xfer.start / 1e9, s->xfer.op);
+    }
+    s->xfer.open = true;
+    s->xfer.who = s->armed;
+    s->xfer.op = cbw[15];
+    s->xfer.len = ldl_le_p(cbw + 8);
+    s->xfer.lba = ldl_be_p(cbw + 17);
+    s->xfer.blocks = lduw_be_p(cbw + 22);
+    s->xfer.start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->xfer.held = 0;
+}
+
+/* Its CSW reached the buffer: one line, and the task's totals. */
+static void cdj_usbh_xfer_close(CdjUsbhState *s, const uint8_t *csw)
+{
+    const CdjCaller *w = &s->xfer.who;
+    int64_t end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t moved = s->xfer.len - MIN(ldl_le_p(csw + 8), s->xfer.len);
+    const char *name = scsi_op_name(s->xfer.op);
+    char op[64], calls[ARRAY_SIZE(w->calls) * 9 + 3] = "";
+    unsigned i;
+
+    if (!s->xfer.open) {
+        return;
+    }
+    s->xfer.open = false;
+    if (s->xfer.op == 0x28 || s->xfer.op == 0x2a) {
+        snprintf(op, sizeof(op), "%s lba %#x x%u", name, s->xfer.lba,
+                 s->xfer.blocks);
+    } else if (name) {
+        snprintf(op, sizeof(op), "%s", name);
+    } else {
+        snprintf(op, sizeof(op), "op %02x", s->xfer.op);
+    }
+    for (i = 0; i < w->ncalls; i++) {
+        snprintf(calls + strlen(calls), sizeof(calls) - strlen(calls),
+                 "%s%08x", i == 0 ? "" : i == 3 && w->skipped ? ",.." : ",",
+                 w->calls[i]);
+    }
+    fprintf(stderr, "cdj2000-usb: xfer t=%.6f..%.6f %7.3f ms rate %7.3f ms "
+            "%s %u B status %u task %s sp %08x pc %08x pr %08x calls %s\n",
+            s->xfer.start / 1e9, end / 1e9, (end - s->xfer.start) / 1e6,
+            s->xfer.held / 1e6, op, moved, csw[12], w->task, w->sp, w->pc,
+            w->pr, calls[0] ? calls : "-");
+    for (i = 0; i < ARRAY_SIZE(s->xfer_task) && s->xfer_task[i].task[0] &&
+                strcmp(s->xfer_task[i].task, w->task); i++) {
+    }
+    if (i == ARRAY_SIZE(s->xfer_task)) {
+        i--;                            /* more tasks than rows: pooled */
+        pstrcpy(s->xfer_task[i].task, sizeof(s->xfer_task[i].task), "(others)");
+    } else if (!s->xfer_task[i].task[0]) {
+        pstrcpy(s->xfer_task[i].task, sizeof(s->xfer_task[i].task), w->task);
+    }
+    s->xfer_task[i].commands++;
+    s->xfer_task[i].bytes += moved;
+    s->xfer_task[i].busy += end - s->xfer.start;
+    s->xfer_task[i].held += s->xfer.held;
+}
+
+static void cdj_usbh_xfer_report(Notifier *n, void *data)
+{
+    CdjUsbhState *s = container_of(n, CdjUsbhState, xfer_exit);
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(s->xfer_task) && s->xfer_task[i].task[0]; i++) {
+        fprintf(stderr, "cdj2000-usb: xfer task %-24s %6" PRIu64 " commands "
+                "%10" PRIu64 " B busy %8.3f s rate %8.3f s\n",
+                s->xfer_task[i].task, s->xfer_task[i].commands,
+                s->xfer_task[i].bytes, s->xfer_task[i].busy / 1e9,
+                s->xfer_task[i].held / 1e9);
+    }
+}
+
 /*
  * A transaction is over on the device's side.  With CDJ_USB_READ_BPS a bulk
  * IN packet's data reaches the pipe's buffer only size / rate of guest time
- * later; the CSW is moved at the same rate, as it is on the wire.  Without a
- * rate this is cdj_usbh_packet_finish() at once, exactly as before.
+ * later; the CSW is moved at the same rate, as it is on the wire.  Stress
+ * mode holds the first data packet of a READ(10) for the latency and stall
+ * drawn at its CBW as well.  Without either this is cdj_usbh_packet_finish()
+ * at once, exactly as before.
  */
 static void cdj_usbh_packet_done(CdjUsbhState *s, CdjUsbhPipe *p)
 {
     USBPacket *pkt = &p->packet;
 
-    if (s->rate.bps && pkt->pid == USB_TOKEN_IN && !pipe_is_dcp(p)
-        && pkt->status == USB_RET_SUCCESS && pkt->actual_length) {
-        int64_t hold = cdj_media_rate_ns(&s->rate, pkt->actual_length);
+    if (s->fault.every[FAULT_HALT] && pkt->pid == USB_TOKEN_IN
+        && pipe_is_bulk(p) && pkt->status == USB_RET_SUCCESS
+        && packet_is_csw(p, pkt->actual_length)
+        && cdj_usbh_fault(s, FAULT_HALT)) {
+        memcpy(p->halt_buf, p->pkt_buf, sizeof(p->halt_buf));
+        p->halt_csw = true;
+        pkt->status = USB_RET_STALL;
+        fprintf(stderr, "cdj2000-usb: stress: CSW tag %08x on pipe%u answered "
+                "STALL t=%.6f\n", ldl_le_p(p->halt_buf + 4), p->nr,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+    }
+    if ((s->rate.bps || s->rate.stress) && pkt->pid == USB_TOKEN_IN
+        && !pipe_is_dcp(p) && pkt->status == USB_RET_SUCCESS
+        && pkt->actual_length) {
+        int64_t hold = cdj_media_rate_ns(&s->rate, pkt->actual_length)
+                       + (s->rate.stress ? cdj_media_stress_ns(&s->rate) : 0);
 
         if (hold > 0) {
             p->held = true;
@@ -843,8 +1080,23 @@ static void cdj_usbh_packet_finish(CdjUsbhState *s, CdjUsbhPipe *p)
     if (pid == USB_TOKEN_IN) {
         unsigned maxp = pipe_maxp(s, p);
 
+        if (s->fault.sense_patch && !pipe_is_dcp(p) && actual >= 14
+            && !packet_is_csw(p, actual) && (p->pkt_buf[0] & 0x7e) == 0x70) {
+            s->fault.sense_patch = false;
+            s->fault.sense++;
+            p->pkt_buf[2] = (p->pkt_buf[2] & 0xf0) | 0x03;  /* MEDIUM ERROR */
+            p->pkt_buf[12] = 0x11;      /* UNRECOVERED READ ERROR */
+            p->pkt_buf[13] = 0x00;
+        }
+
         if (!pipe_is_dcp(p) && actual && !packet_is_csw(p, actual)) {
             cdj_media_rate_data(&s->rate, actual, p->held_ns);
+        }
+        if (!pipe_is_dcp(p)) {
+            s->xfer.held += p->held_ns;
+            if (s->xfer_log && packet_is_csw(p, actual)) {
+                cdj_usbh_xfer_close(s, p->pkt_buf);
+            }
         }
         if (s->trace_scsi && packet_is_csw(p, actual)) {
             cdj_usbh_trace(s, "pipe%u: CSW tag %08x residue %u status %u",
@@ -922,6 +1174,38 @@ static void cdj_usbh_packet_finish(CdjUsbhState *s, CdjUsbhPipe *p)
     cdj_usbh_kick(s, KICK_NS);
 }
 
+/* A CBW on its way to the device: CDJ_USB_SHORT and CDJ_USB_READ_ERROR. */
+static void cdj_usbh_fault_cbw(CdjUsbhState *s, uint8_t *cbw)
+{
+    uint8_t *cb = cbw + 15;
+    uint32_t lba = ldl_be_p(cb + 2);
+    unsigned blocks = lduw_be_p(cb + 7), nr;
+    double t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9;
+
+    for (nr = 0; nr < NR_PIPES; nr++) {
+        if (s->pipe[nr].halt_csw) {
+            /* The driver went on without the CSW; the device did too. */
+            s->pipe[nr].halt_csw = false;
+            s->fault.halt_dropped++;
+        }
+    }
+    s->fault.sense_patch = s->fault.sense_due && cb[0] == 0x03;
+    s->fault.sense_due = false;
+    if (cb[0] != 0x28) {
+        return;
+    }
+    if (cdj_usbh_fault(s, FAULT_READ_ERROR)) {
+        stl_be_p(cb + 2, 0xffffff00);
+        s->fault.sense_due = true;
+        fprintf(stderr, "cdj2000-usb: stress: READ(10) block %#x x%u fails, "
+                "sense 03/11/00 t=%.6f\n", lba, blocks, t);
+    } else if (blocks >= 2 && cdj_usbh_fault(s, FAULT_SHORT)) {
+        stw_be_p(cb + 7, blocks - 1);
+        fprintf(stderr, "cdj2000-usb: stress: READ(10) block %#x x%u one "
+                "block short t=%.6f\n", lba, blocks, t);
+    }
+}
+
 static bool cdj_usbh_running(CdjUsbhState *s)
 {
     uint16_t syscfg = rd(s, R_SYSCFG);
@@ -939,7 +1223,8 @@ static void cdj_usbh_run_pipe(CdjUsbhState *s, CdjUsbhPipe *p)
         unsigned len;
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-        if (!p->tx_valid) {
+        if (!p->tx_valid
+            && !(p->tx_dma && p->tx->len - p->tx_pos >= pipe_maxp(s, p))) {
             return;
         }
         if (now < p->tx_hold_until) {
@@ -953,12 +1238,19 @@ static void cdj_usbh_run_pipe(CdjUsbhState *s, CdjUsbhPipe *p)
         len = MIN(p->tx->len - p->tx_pos, pipe_maxp(s, p));
         len = MIN(len, PKT_BUF_SIZE);
         memcpy(p->pkt_buf, p->tx->data + p->tx_pos, len);
-        if (s->rate.log && len == 31 && !memcmp(p->pkt_buf, "USBC", 4)
+        if (s->xfer_log && len == 31 && !memcmp(p->pkt_buf, "USBC", 4)) {
+            cdj_usbh_xfer_open(s, p->pkt_buf);
+        }
+        if ((s->rate.log || s->rate.stress) && len == 31
+            && !memcmp(p->pkt_buf, "USBC", 4)
             && p->pkt_buf[15] == 0x28) {
             const uint8_t *cb = p->pkt_buf + 15;
 
             cdj_media_rate_command(&s->rate, "READ(10)", ldl_be_p(cb + 2),
                                    lduw_be_p(cb + 7));
+        }
+        if (s->fault.on && len == 31 && !memcmp(p->pkt_buf, "USBC", 4)) {
+            cdj_usbh_fault_cbw(s, p->pkt_buf);
         }
         if (s->trace_scsi && len == 31 && !memcmp(p->pkt_buf, "USBC", 4)) {
             const uint8_t *cb = p->pkt_buf + 15;
@@ -1045,6 +1337,7 @@ static void cdj_usbh_child_detach(USBPort *port, USBDevice *dev)
         if (p->held && p->packet.ep && p->packet.ep->dev == dev) {
             pipe_drop_held(p);
         }
+        p->halt_csw = false;
     }
 }
 
@@ -1208,6 +1501,14 @@ static void cdj_usbh_fifo_write(CdjUsbhState *s, unsigned fifo,
         bytes[i] = value >> (8 * i);
     }
     g_byte_array_append(p->tx, bytes, size);
+    if (p->tx_dma) {
+        cdj_usbh_kick(s, KICK_NS);      /* the tail may have filled a packet */
+    }
+    /* The write that completes a CBW's signature: whose command it is. */
+    if (s->xfer_log && p->tx->len >= 4 && p->tx->len - size < 4
+        && !memcmp(p->tx->data, "USBC", 4)) {
+        cdj_main_caller(&s->armed);
+    }
 }
 
 static uint16_t cdj_usbh_fifoctr_read(CdjUsbhState *s, unsigned fifo)
@@ -1533,14 +1834,61 @@ static void cdj_usbh_reset(DeviceState *dev)
         p->in_total = 0;
         p->retries = 0;
         pipe_drop_held(p);
+        p->halt_csw = false;
         pipe_rx_clear(p);
         pipe_tx_clear(p);
     }
     memset(s->dma, 0, sizeof(s->dma));
+    s->fault.sense_due = s->fault.sense_patch = false;
     s->reset_done = false;
     s->setup_pending = false;
     s->irq_level = false;
     qemu_set_irq(s->irq, 0);
+}
+
+static void cdj_usbh_faults_report(Notifier *n, void *data)
+{
+    CdjUsbhFaults *f = container_of(n, CdjUsbhFaults, exit);
+
+    fprintf(stderr, "cdj2000-usb: stress: injected %" PRIu64 " NAKs on bulk "
+            "IN, %" PRIu64 " halts on a CSW (%" PRIu64 " CSWs read after the "
+            "clear, %" PRIu64 " dropped), %" PRIu64 " short reads, %" PRIu64
+            " read errors (%" PRIu64 " senses made 03/11/00)\n",
+            f->count[FAULT_NAK], f->count[FAULT_HALT], f->csw_after_halt,
+            f->halt_dropped, f->count[FAULT_SHORT], f->count[FAULT_READ_ERROR],
+            f->sense);
+}
+
+/* The four knobs; a typo stops the board, as the other stress knobs do. */
+static void cdj_usbh_faults_init(CdjUsbhState *s)
+{
+    unsigned f;
+
+    for (f = 0; f < NR_FAULTS; f++) {
+        const char *value = getenv(fault_knob[f]);
+
+        if (value && *value && !cdj_stress_u64(value, &s->fault.every[f])) {
+            error_report("cdj2000: %s: not EVERY (one in EVERY, 0 off): %s",
+                         fault_knob[f], value);
+            exit(1);
+        }
+        if (s->fault.every[f]) {
+            cdj_stress_rng_init(&s->fault.rng[f], cdj_stress_seed,
+                                fault_knob[f]);
+            s->fault.on = true;
+        }
+    }
+    if (!s->fault.on) {
+        return;
+    }
+    fprintf(stderr, "cdj2000-usb: stress: faults, one in EVERY (0 off): "
+            "CDJ_USB_NAK=%" PRIu64 " CDJ_USB_HALT=%" PRIu64 " CDJ_USB_SHORT=%"
+            PRIu64 " CDJ_USB_READ_ERROR=%" PRIu64 " (seed %" PRIu64 ")\n",
+            s->fault.every[FAULT_NAK], s->fault.every[FAULT_HALT],
+            s->fault.every[FAULT_SHORT], s->fault.every[FAULT_READ_ERROR],
+            cdj_stress_seed);
+    s->fault.exit.notify = cdj_usbh_faults_report;
+    cdj_add_exit_report(&s->fault.exit);
 }
 
 static void cdj_usbh_realize(DeviceState *dev, Error **errp)
@@ -1552,6 +1900,7 @@ static void cdj_usbh_realize(DeviceState *dev, Error **errp)
     /* CDJ_USBH_TRACE=scsi: only the mass-storage commands and their
        statuses, failures and DMA -- the full trace prints every register
        read, hundreds of megabytes over a stick's library. */
+    s->sync = getenv("CDJ_USB_SYNC") && atoi(getenv("CDJ_USB_SYNC"));
     s->trace_scsi = !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi")
         || !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi+write");
     s->trace_on_write = !g_strcmp0(getenv("CDJ_USBH_TRACE"), "scsi+write");
@@ -1573,6 +1922,12 @@ static void cdj_usbh_realize(DeviceState *dev, Error **errp)
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_usbh_timer, s);
     cdj_media_rate_init(&s->rate, "usb", "CDJ_USB_READ_BPS");
+    cdj_usbh_faults_init(s);
+    s->xfer_log = getenv("CDJ_USB_XFER_LOG") && atoi(getenv("CDJ_USB_XFER_LOG"));
+    if (s->xfer_log) {
+        s->xfer_exit.notify = cdj_usbh_xfer_report;
+        qemu_add_exit_notifier(&s->xfer_exit);
+    }
     memory_region_init_io(&s->iomem, OBJECT(dev), &cdj_usbh_ops, s,
                           "cdj2000.usbh", CDJ_USBH_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);

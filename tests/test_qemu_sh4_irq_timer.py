@@ -1,6 +1,7 @@
 """Exercise the patched SH-4 INTC and TMU in QEMU without deck firmware."""
 
 from contextlib import contextmanager
+import itertools
 import json
 import os
 from pathlib import Path
@@ -54,7 +55,8 @@ def _connect(address, process, log, deadline):
 
 
 @contextmanager
-def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
+def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool | str = False,
+            env: dict | None = None):
     if not QEMU.is_file():
         pytest.skip('requires the custom QEMU build')
     # A short directory: Unix socket paths are limited to about 104 bytes.
@@ -78,7 +80,8 @@ def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
             if icount:
                 # Guest time from instructions only: what the guest does
                 # between two timer ticks is the same on every host.
-                command += ['-icount', 'shift=0,sleep=off']
+                command += ['-icount', icount if isinstance(icount, str)
+                            else 'shift=0,sleep=off']
         command += ['-qtest', f'{chardevs[0]},server=on,wait=off',
                     '-qmp', f'{chardevs[1]},server=on,wait=off']
         # QEMU logs every qtest command to stderr.  A file takes it: a pipe
@@ -87,7 +90,8 @@ def machine(rom: bytes, *, virtual_clock: bool = False, icount: bool = False):
         log = root / 'stderr.txt'
         with open(log, 'wb') as stderr:
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=stderr)
+                                       stdout=subprocess.DEVNULL, stderr=stderr,
+                                       env=env and {**os.environ, **env})
         try:
             deadline = time.monotonic() + 10
             with _connect(addresses[0], process, log, deadline) as qtest, \
@@ -327,3 +331,74 @@ def test_intc_selects_higher_priority_pending_tmu_vector():
         else:
             pytest.fail('the guest did not accept a TMU interrupt')
         assert vector == 0x5a0  # TMU1, despite its later source order
+
+
+# A counter loop: R1 = 0x04002000; R0 = 0; loop: R0 += 1, @R1 = R0, BRA loop
+# with a NOP in its delay slot. Four instructions per turn.
+_COUNTER_ROM = struct.pack('<6HI', 0xd102, 0xe000, 0x7001, 0x2102, 0xaffc,
+                           0x0009, 0x04002000)
+
+
+@pytest.mark.parametrize('mips, expected', [(None, 250), ('162', 162), ('216.5', 216.5)])
+def test_icount_mips_sets_the_guest_instruction_rate(mips, expected):
+    """qemu-icount-mips.patch: CDJ_ICOUNT_MIPS replaces -icount's 2^shift ns."""
+    env = {'CDJ_ICOUNT_MIPS': mips} if mips else None
+    with machine(_COUNTER_ROM, icount='shift=2,sleep=off', env=env) as (request, execute):
+        request('writel 0xffd80008 0xffffffff')  # TMU0 free-running at P-phi/4
+        request('writel 0xffd8000c 0xffffffff')
+        request('writew 0xffd80010 0')  # TCR: the channel counts once written
+        request('writeb 0xffd80004 1')
+        execute('cont')
+        time.sleep(.3)
+        execute('stop')
+        turns = request('readl 0x04002000')
+        ticks = 0xffffffff - request('readl 0xffd8000c')
+        assert turns > 100000
+        # 13.5 MHz TMU ticks against four instructions a turn (+2 to start).
+        rate = (4 * turns + 2) / (ticks / 13.5)
+        assert rate == pytest.approx(expected, rel=.002)
+
+
+# 162 would hide it: there a TMU tick is 12 instructions to the ps.
+@pytest.mark.parametrize('mips', [None, '173'])
+def test_other_timers_do_not_move_an_interrupt(mips):
+    """qemu-icount-mips-round.patch: TMU0's interrupt comes at the same instruction with and without a TMU1
+    underflow (no interrupt, but it ends an instruction budget) three ticks before it."""
+    # VBR = 0x04000000, SR with MD and RB, BL clear, then _COUNTER_ROM's loop; the handler keeps SPC beside the counter.
+    rom = struct.pack('<12H3I', 0xd005, 0x402e, 0xd005, 0xd106, 0x400e, 0xe000, 0x7001, 0x2102, 0xaffc, 0x0009, 9, 9,
+                      0x04000000, 0x60000000, 0x04002000)
+    handler = struct.pack('<4H', 0x0242, 0x1121, 0xaffe, 0x0009)
+    seen = {}
+    for period, other in itertools.product(range(13490, 13520), (False, True)):
+        with machine(rom, icount='shift=2,sleep=off', env={'CDJ_ICOUNT_MIPS': mips} if mips else None) as (request,
+                                                                                                             execute):
+            request(f'write 0x04000600 {len(handler)} 0x{handler.hex()}')
+            request('writel 0xffd40000 0x04000000')     # TMU0 level 4
+            for base, count, control in ((0xffd80008, period, 0x20), (0xffd80014, period - 3, 0)):
+                request(f'writel {base:#x} {count}')
+                request(f'writel {base + 4:#x} {count}')
+                request(f'writew {base + 8:#x} {control}')
+            request(f'writeb 0xffd80004 {3 if other else 1}')
+            execute('cont')
+            deadline = time.monotonic() + 5
+            while not request('readl 0x04002004'):
+                assert time.monotonic() < deadline, 'no interrupt'
+                time.sleep(.001)
+            seen.setdefault(period, []).append((request('readl 0x04002000'), request('readl 0x04002004')))
+    assert not {p: at for p, at in seen.items() if at[0] != at[1]}
+    # qemu-sh4-delay-slot-irq.patch: one that comes in the loop's delay slot is taken right after it, not when the
+    # instruction budget ends (16383 loops later). A tick is at most 5 loops.
+    loops = [at[0][0] for at in seen.values()]
+    assert max(loops) - min(loops) < 5 * len(loops), loops
+
+
+def test_icount_mips_refuses_a_bad_rate():
+    if not QEMU.is_file():
+        pytest.skip('requires the custom QEMU build')
+    result = subprocess.run(
+        [str(QEMU), '-M', 'cdj2000nxs-main', '-display', 'none', '-nodefaults',
+         '-icount', 'shift=2,sleep=off', '-S'],
+        env={**os.environ, 'CDJ_ICOUNT_MIPS': '0'}, capture_output=True,
+        text=True, timeout=10)
+    assert result.returncode != 0
+    assert 'CDJ_ICOUNT_MIPS=0' in result.stderr

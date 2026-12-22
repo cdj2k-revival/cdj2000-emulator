@@ -78,6 +78,8 @@ typedef struct CdjDspHost {
     int64_t win_lag_ns, win_lead_ns;    /* the same since the last report */
     int64_t slack_ns;           /* 0: the core may lag without bound */
     int64_t slack_poll_ns;
+    int64_t lag_ns;             /* the core runs at least this far behind */
+    bool sync;                  /* no thread: chunks on the virtual clock */
     QEMUTimer *slack_timer;
     QemuMutex progress_lock;    /* @dsp_ns, for the slack timer's wait */
     QemuCond progress;
@@ -100,6 +102,10 @@ typedef struct CdjDspHost {
     /* Called with the core's lock held after each chunk it has run, with
      * the DSP's own clock; NULL for chips that need nothing paced. */
     void (*after_chunk)(void *chip, int64_t dsp_ns);
+    /* Called the same way after each slice, for a chip whose events need
+     * finer time than a chunk (an idle core then skips one slice at a
+     * time); NULL: not called. */
+    void (*after_slice)(void *chip);
     void *chip;
     CdjDspWires wires;
     Notifier profile_exit;      /* C66X_JIT_PROFILE: free the core at exit */

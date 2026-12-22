@@ -62,7 +62,15 @@ set -- \
     "$REPO/patches/qemu-sh4-tcg-fast-paths.patch" \
     "$REPO/patches/qemu-sh-tmu-catch-up.patch" \
     "$REPO/patches/qemu-main-loop-macos-hires.patch" \
-    "$REPO/patches/qemu-usb-hub-high-speed.patch"
+    "$REPO/patches/qemu-usb-hub-high-speed.patch" \
+    "$REPO/patches/qemu-icount-advance.patch" \
+    "$REPO/patches/qemu-sh4-odd-fetch-address-error.patch" \
+    "$REPO/patches/qemu-icount-mips.patch" \
+    "$REPO/patches/qemu-icount-notify-expired.patch" \
+    "$REPO/patches/qemu-icount-mips-round.patch" \
+    "$REPO/patches/qemu-sh4-delay-slot-irq.patch" \
+    "$REPO/patches/qemu-sh4-mem-timing.patch" \
+    "$REPO/patches/qemu-pflash-cfi02-faults.patch"
 applied=0
 index=0
 for patch in "$@"; do

@@ -105,6 +105,45 @@ If you pass a card image that does not exist, `view_vm` says so and stops. That
 check exists because MAIN exits before the GUI ever reaches it, and the window
 would otherwise show the boot screen for ever without saying why.
 
+### A card with coloured cues (a rekordbox 6 / 7 export, synthetic)
+
+```sh
+python -m tools.cdj_main.cue_fixture --out runs/cards/cuefix        # three tracks, spec built in
+python -m tools.cdj_main.cue_fixture --print-spec > tracks.json     # edit, then --spec tracks.json
+python -m tools.cdj_main.view_vm --sd runs/cards/cuefix/card.img
+python -m tools.cdj_main.anlz_cues runs/cards/cuefix/stick          # list every cue of every .DAT / .EXT
+```
+
+`rb_card` and `stick_card` need a rekordbox library or a real stick, and the library's analysis files hold no cues.
+`cue_fixture` writes the whole export itself from a JSON spec, with no rekordbox, ffmpeg or third-party music (a track
+with `"mp3": 320` needs ffmpeg; `"noise": 0.1` marks every sample), and the
+same spec gives the same files byte for byte. Per track: a WAV whose kick, downbeat click and phrase tone sit on exact
+samples; `export.pdb` (title, key, BPM, playlist; rb_card's PDB editing); and the `.DAT` / `.EXT` in the folder the
+player computes from the path (`anlz_path.py`), with PQTZ (one entry per beat), PWAV, PWV2, PWV3 and the cue lists.
+`summary.txt` lists every cue in seconds. The built-in spec has hot cues A to H (plain, coloured by RGB, a synthetic
+code and RGB pair, a 4-beat and an 8-beat hot loop, comments), nine memory cues in colour ids 0 to 8, a memory loop
+and a half-beat memory loop, one track without cues. Left out: PWV5 / PWV4 / PQT2 / `.2EX` (a deck falls back to the
+blue waveform).
+
+What a rekordbox export holds for cues (`tools/cdj_main/anlz_cues.py` has the byte layout):
+
+| where | what |
+| --- | --- |
+| `.DAT`, two `PCOB` tags (hot list, then memory list), read by the CDJ-2000 | `PCPT` entries, 0x38 bytes: cue number (0 = memory), time and loop end in ms, point or loop. **No colour.** Hot cues A to C only |
+| `.EXT`, the same two `PCOB` tags | hot cues D to H |
+| `.EXT`, two `PCO2` tags (hot, memory), read by the 2000NXS2 and later | `PCP2` entries, 88 bytes plus the comment: a memory cue or loop's **colour id at +0x1C** (0 none, 1 to 8 = the rows Pink, Red, Orange, Yellow, Green, Aqua, Blue, Purple of `export.pdb`'s colour table), a quantised loop's length in beats, the comment, and for hot cues the **colour code and RGB** after the comment |
+| `export.pdb` | the colour table rows 1 to 8 (rekordbox-pdb's base export has them); a memory cue's colour is not in the PDB |
+
+Sources: Deep Symmetry's rekordbox export analysis (ANLZ "Cue List Tag" and "Extended (nxs2) Cue List Tag"), crate-digger's
+`rekordbox_anlz.ksy` (`color_id`, `color_code`), beat-link's `CueList`. Checked byte for byte against the real rekordbox 6 / 7
+exports in our fixture cards: the hot cue lists, the empty memory lists and every `PCP2` field (`tests/test_anlz_cues.py`
+holds two real entries as vectors), and read back with pyrekordbox's independent parser (`tests/test_cue_fixture.py`).
+**Not checked against a rekordbox export:** a non-empty rekordbox *memory* list (its header words and order links
+follow the CDJ's own lists and the documentation), a memory *loop*'s status word, and which code goes with which RGB for
+a palette colour (our one palette cue is synthetic). Run `anlz_cues` on a real stick with coloured memory cues to settle
+these. The audio recipe, the spec and the bar and beat arithmetic follow FilHouston's test stick builder in Stijn
+Jacobs' cdj-nxs2-qemu (`scripts/media/make_test_stick.py`), which goes through baken and ffmpeg instead.
+
 ### The buttons
 
 The virtual buttons sit **beside** the picture, never on it. `BROWSE`,
@@ -160,6 +199,33 @@ Useful flags: `--frames DIR --frame-every 2` samples the screen on a fixed grid,
 and `--no-peer` switches off the canned MAIN answers so that what appears on
 screen came from the machine rather than from a file.
 
+## Faster, repeatable runs
+
+```sh
+CDJ_COSIM_FAST=1 python -m tools.cdj_main.boot_vm --cosim ...
+```
+
+`boot_vm --cosim`, and everything that starts it (`cosim_scenario`), takes this
+switch. It is off by default. It sets three things, which can also be set alone:
+
+| variable | does |
+|---|---|
+| `CDJ_COSIM_SHM`, `BFIN_COSIM_SHM` | (`boot_vm` picks the path) the two boards tell each other their time and pass their frames in shared memory; the socket only wakes a board that sleeps. What is said, and at what guest time, does not change. A simulator without patch 34 is noticed and served over the socket. |
+| `CDJ_C6727_SYNC=1` | the real DSP core runs on MAIN's thread, a 100 us chunk at a time from the virtual clock, instead of on its own. It is then from 50 us behind to 50 us ahead of MAIN; on its thread it is up to 100 us behind, wherever the host puts it. `CDJ_C6727_SLACK_US` has nothing to do in this mode. Needs `-icount`. |
+| `CDJ_USB_SYNC=1` | a read of the stick's image is waited for on the spot, as the SD card's model always does, instead of landing at the guest time the host's disk is done. `CDJ_USB_READ_BPS` works as before. A passed-through USB device is not affected. |
+
+Without the last two, two runs of one input are not the same run: the DSP and
+the stick answer when the host gets to it. With them the same input gives the
+same log, interrupts, link traffic, audio and frames, byte for byte (checked
+over 60 and 72 guest seconds with a track playing), as long as the input itself
+comes at guest times (`CDJ_PANEL_KEYS`, `CDJ_MAIN_POKE_AT`), and up to where the
+shorter run ends: a run is still stopped at a host time.
+A key sent over the panel's socket arrives when the host sends it.
+
+`CDJ_COSIM_SPIN_US` / `BFIN_COSIM_SPIN_US` (20, a guess: about what a sleep and
+a wake-up cost) is how long a board looks for the other one's time before it
+sleeps.
+
 ## Dense frames, for an animation
 
 `--frames` samples the live frame on a wall-clock tick (2 s by default): enough for before and after, far too
@@ -207,6 +273,41 @@ published frame; the defaults 19 %, 2.8 million; fill 200 / read 100 / write 30,
 (DMA taking the bus, the display's in the first place) or a cache that does not hold on the deck.  Set the
 three numbers from a measurement on the deck, not from this table.
 
+## What the glass shows while the GUI draws (scan-out)
+
+The GUI board has no display controller: the PPI's DMA reads one frame buffer out of SDRAM, row after row, and
+the panel shows the rows in the order they arrive.  On a deck that takes the whole frame period, about 65 us a row
+at 60 Hz, so a firmware that writes into the buffer being scanned puts a frame on the glass that is half old and
+half new.  The simulator's paced time bases send the rows of a frame back to back instead, at the end of the
+period and just before the frame interrupt; every frame it publishes is the buffer at one instant, and that half
+drawn frame never appears in a capture, however dense.
+
+    python -m tools.cdj_main.cosim_scenario ... --gui-env BFIN_PPI_SCANOUT=1 --dense-fps 60
+
+`BFIN_PPI_SCANOUT=1` (patch 19) sends each row at its own time in the frame (the period of `BFIN_PPI_FPS` over
+the channel's Y_COUNT rows: 255 on this panel, 260 on the other revision), so the published frame is what the
+panel scanned.  At the end of every frame it also reads the rows back from where they came from and logs a line
+in the GUI log when the core wrote any of them after its scan:
+
+    ppi scanout: frame 4711 torn, 37 rows (101..137) written after their scan, start 0x50db38, t81.204; 3 of 4711 frames torn
+
+(every one of the first hundred, then one in a hundred).  Evidence that the pacing is on comes with it: the first three
+frames and every six-hundredth log `ppi scanout: frame 2 scanned over 16.4 ms (255 rows, t1.234)`, the guest time from
+row 0 to the last row (back to back it would read about 0 ms).  `BFIN_PPI_SCANOUT_TEAR=N` is a positive control for the
+detector: once row N of a frame has gone out, the simulator flips a byte in the source of row 0, as a core writing
+into the buffer being scanned would, so every frame must then be reported torn (1 row, 0..0).  A torn frame is the proof that the deck showed
+something no instant of the buffer holds; none in a run means the firmware only draws into buffers the panel is
+not scanning, and a glitch on the deck then has another cause.  It works on the wall clock and the virtual
+base; `BFIN_PPI_DMA_DELAY` still wins when set.  The cost is an event per row, about 15,000 a second of guest
+time, and one read of the frame per frame.  On the wall clock a row every 65 us is below the third of a
+millisecond the run loop sleeps for, so the simulator spins instead of parking and keeps a host core busy (the
+GUI board alone, 60 s: parked 26 s of 56 without it, 0 s of 49 with it); `cosim_scenario`'s virtual base jumps
+from event to event and does not pay that.
+
+Two other differences matter for a glitch that the deck shows and the emulator does not: the GUI core is faster
+here (see "A slower GUI core" above; `BFIN_MEM_STALL=1` belongs with this), and `--dense-fps` below the
+published rate (about 55 a second) drops frames, so a glitch one frame long is kept only with 60.
+
 ## A key held from the first second
 
 `boot_vm --hold-key KEY[:SECONDS]` (also `cosim_scenario`) holds a panel key from guest time zero for SECONDS
@@ -253,6 +354,29 @@ which pixels move by themselves.
 
 A mask from a different world erases exactly the fields that carry the evidence,
 so a mask is only usable against the run it was made for.
+
+## Accept or refuse an emulator build
+
+`python -m tools.cdj_main.regress --out runs/regress/NAME` plays stock firmware through three runs of one deck, one after
+the other, and prints one PASS / FAIL line per scenario; exit code 0 is all passed, 1 a failure, 2 something missing
+or a port taken (PORT..PORT+5, for `link` also PORT+50..PORT+55). `CDJ_QEMU` and `CDJ_BFIN_SIM` pick the build. `--only link` is the two-deck run: two decks at once, so twice the load, and
+not part of the default. Its key sequence has not passed yet: in its one run deck B browsed deck A's card over LINK but stopped one ENTER
+short of the load; the sequence was corrected after that and not run again. The scenarios are in the tool's own help text.
+
+It builds its own card (`cue_fixture`, synthetic, with noise in the tracks so that every stretch of the DAC tap names
+its place in the track) and needs the firmware and ffmpeg. `results.json` keeps the SHA-256 of the QEMU binary and the
+numbers behind the lines. On an Apple Silicon Mac the default takes 6 to 7 minutes.
+
+On stock 4.33 (22.12.2026, three runs, two builds) all seven lines pass: the WAV bit for bit from sample 138 on (after the
+load the DSP fades the first 3 ms in; after CUE it plays from sample 0), HOT CUE B from sample 705976 when it is called from
+the card and from 705600, its exact place, at every later press, loop turns of 88200 samples with an 85-sample blend at the
+seam, the MP3 95 dB from ffmpeg's decode. Two runs of one build are not the same run: the host sends the keys, so each
+arrives up to a second of guest time earlier or later, and with it move the place of the pause and the length of each
+stretch. What the firmware makes of a key did not differ.
+
+Its limits: it says what the emulated deck does, not that a real one does the same. The firmware's own habits are written
+into the checks (after a pause it goes on up to 13 CD frames further back, a loop may be a CD frame off four beats), so a line passes when the
+emulator still does what it did, sample for sample where that is possible. Nothing here looks at the picture.
 
 ## Diagnostics
 
@@ -422,6 +546,25 @@ went in back to back (see `CDJ_LINK_RX_GAP_US`).
 show: `E-7010` is the audio DSP, `E-7020` the USB device, `E-7001` the disc
 drive. One caution per priority survives, so killing the loudest one usually
 reveals another that was pending all along.
+
+### Task stacks at exit (`CDJ_REPORT=1`)
+
+With `CDJ_REPORT=1` the MAIN board ends its log with one line per RTOS task:
+
+```
+cdj2000-main: stack tsk_DJcontInBufFile      base 0x048346c8 size  2048 used  1228 left   820 fill 70  StackCheckArea ok
+```
+
+The tasks come from the application's own task records in SDRAM (entry,
+priority, stack size, stack base, name), found by scanning, so a modified
+MAIN image is covered as the stock is. The RTOS fills each new stack with a
+byte of its own (the task id); `used` is the high-water, from the top of the
+stack down to the deepest word that lost the fill, and `left` what stayed
+intact below it. `StackCheckArea ok` means the string the firmware's own
+stack check compares is still at the bottom; a stack that had one and lost it
+shows nothing there. `used - (no fill)` is a task that never started. The
+high-water is what this run reached: the emulator answers every media request
+at once and in one way, so a deck on a slow stick can go deeper.
 
 ## Speed
 
@@ -831,6 +974,89 @@ list 22 s, LOAD 26 s, load closed 74 s, PLAY 76 s, REMAIN counting 04:52 -> 04:4
 88 s of guest time (`runs/cosim/scenario-9`). `--manual --show` starts the same
 machine with the deck window and presses nothing.
 
+**SH-4 at deck speed.** Under `--cosim` MAIN's guest time is its instruction
+count: `-icount shift=2` makes every instruction 4 ns, 250 million a guest
+second, whatever the instruction. `CDJ_ICOUNT_MIPS=N` in QEMU's environment
+(`patches/qemu-icount-mips.patch`) makes it N million a guest second instead,
+any N, not only 1000 / 2^shift. Every device keeps its own timing in ns (TMU,
+USB and SD rates, the LINK, the DSP, the GUI link), so code that needs more
+instructions than the deck has meets its deadlines late, as on the deck:
+
+```
+CDJ_ICOUNT_MIPS=216 python -m tools.cdj_main.boot_vm --cosim ...   # nominal deck
+CDJ_ICOUNT_MIPS=162 python -m tools.cdj_main.boot_vm --cosim ...   # slow end: budget checks
+```
+
+The calibration, and why it is a range:
+
+| | value | from |
+|---|---|---|
+| CPU | SH7764, SH-4A core, at most 324 MHz (583 Dhrystone MIPS), 32 KB instruction + 32 KB operand cache, 108 MHz SDRAM bus | Renesas' SH7764 announcement (2007) |
+| peripheral clock | 54 MHz: TMU0's 1 ms tick is TCOR 0x34bb + 1 at P-phi/4 | the firmware, `cdj2000_main.c` |
+| core clock | 324 MHz: both clock modes the chip has give CPU : SuperHyway : bus : peripheral = 6 : 2 : 2 : 1, so a 54 MHz P-phi leaves no other value | SH7764 hardware manual (R01UH0360JJ0300), table 10.2 |
+| caches | on, copy-back: the application invalidates both (CCR 0x808 at 0x04000818) and turns them on (CCR 0x105 at 0x0400086a); code and the kernel heap (0x05792270..) are in cached P0. About one SDRAM pointer literal in ten is a P2 (uncached) address | the firmware |
+| cycles per instruction | 1.0 at best (dual issue, cache-resident code: the Dhrystone figure), 2.0 at worst (misses to the 108 MHz SDRAM, multiply and load latencies) | estimate |
+| **deck rate** | **162 .. 324 M instructions a second, nominal 216** (1.5 cycles an instruction) | 324 MHz / 2.0 .. 1.0 |
+| against the emulator's 250 | 0.77 .. 1.54 x slower, nominal 1.16 x | |
+
+So the default 250 lies inside the range: a CPU budget measured at 250 is
+optimistic by up to 1.54 x, not by 1.5 .. 2.5 x (that figure assumed a 200 MHz
+core). 162 is the setting for a go / no-go check of a CPU-heavy feature. The
+model is one cost for every instruction: no cycle counts per instruction class,
+and no waits for memory unless `CDJ_MAIN_MEM=1` adds them (next paragraph). A
+real measurement on a deck (an idle count over a known stretch) would replace
+the range with a number.
+
+**Memory waits.** `CDJ_MAIN_MEM=1` (`patches/qemu-sh4-mem-timing.patch`, needs
+`--cosim`) charges MAIN for what leaves the CPU core: misses of the two 32 KB
+caches (4-way, 32-byte lines, copy-back), uncached P2 accesses, the DSP's
+window, the flash and the on-chip registers, all but the last on one external
+bus. Set the instruction rate to cache-resident code then, not to the 162 ..
+216 above, which already contain an average miss:
+
+```
+CDJ_ICOUNT_MIPS=324 CDJ_MAIN_MEM=1 python -m tools.cdj_main.boot_vm --cosim ...
+CDJ_ICOUNT_MIPS=324 CDJ_MAIN_MEM_LOG=mem.txt python -m tools.cdj_main.boot_vm --cosim ...   # count only
+```
+
+| access | waits, in 108 MHz bus cycles | from |
+|---|---|---|
+| to the bus and back | 4 + 2 | guess: the manual names the stages, not their length |
+| SDRAM read (a cache miss or a P2 load) | 5 to the first quadword (CL 3), 11 on the bus; another row of the bank 6 more | STR 0x00b80107 and MIM 0x03070241 as the reset code writes them; a single access is a 32-byte burst too (manual 11.7) |
+| SDRAM write, store miss, `pref` | none until the bus is taken: 8 a burst, 11 a line read | the same |
+| DSP window (CS3), 32 bits | read 17, 23 on the bus | CS3WCR 0x0240400a, CS3BCR 0x42424300; no wait for the DSP's RDY |
+| flash (CS0), 16 bits | 11, 12 on the bus | CS0WCR 0x01000209 |
+| on-chip register read | 8 | guess for all: the USB module's figure at 108 MHz (manual 21.3.2) |
+
+`CDJ_MAIN_MEM_LOG=FILE` writes one block a guest second: `T` with the guest
+time and, per class, the accesses and their waits in ns, then a line
+`S STACK TIME WAITS` in ns for each 256 bytes of stack that was running, which
+gives the load of each task. Without `CDJ_MAIN_MEM=1` it charges nothing, and
+its times are what the waits would have made of them. Not in the model: DMA
+taking the bus from the CPU (`CDJ_MAIN_STALL` holds MAIN outright), SDRAM
+refresh, instruction pairing and load latencies, CCR (the caches count as on
+from reset). The waits come out of the instruction budget like code does, so
+runs repeat as well as they do without it: MAIN alone to the instruction, the
+two boards, whose co-simulation is not that exact, to 0.01 % of load.
+`tests/test_qemu_sh4_mem_timing.py` checks each class.
+
+Stock 4.33, 324 M/s, WAV from USB (2026-12-22): MAIN's load, idle told by its
+stack, is 4.9 % without and 15.0 % with the waits when a track is loaded, 5.5
+and 16.6 % in play, 5.7 and 17.6 % browsing in play. Two thirds of the busy time
+is waits, half of those instruction-cache misses, so the code that does the work
+runs at about 106 M instructions a second, below the 162 above. Without the
+guessed 6 cycles the 16.6 % would be 10.5 %, with 12 it would be 23 %. No deck has
+confirmed it: the 333 status records a second a deck shows come out either way.
+The idle task polls uncached memory, so it turns about six times slower. A run
+costs QEMU about 1.2 times the CPU time a guest second, counting only 2 times.
+
+**CPU load.** MAIN's idle task spins (on 4.33 in 0x04306100..0x04306aff), so
+the load is the share of instructions outside it, at any rate. The
+`rangecount` plugin (DEVELOPING.md) with `lo=0x04306100,hi=0x04306b00` and a
+`mark` that the work under test passes prints `COUNT ALL` at every pass;
+between two such lines `1 - dCOUNT/dALL` is the load. A profiler that turns
+instructions into ms at 250 M a second has to use N instead.
+
 **Sound: the PCM tap.** `cosim_scenario --audio` records what MAIN streams into
 the DSP (`CDJ_DSP_STREAM_DUMP`) and where the position model says the deck is
 (`CDJ_DSP_TRANSPORT_LOG`, every 10 ms of guest time while it plays), and
@@ -1191,6 +1417,11 @@ The board itself takes a long list of its own, all read with `getenv` in
 `emulator/qemu/`: `CDJ_INPUT_PORT`, `CDJ_PANEL_KEYS`, `CDJ_SD_INSERT`,
 `CDJ_SD_READ_BPS`, `CDJ_USB_READ_BPS` and `CDJ_READ_LOG` (the media's read
 rate in guest time and a log of the reads; "Media read speed" below),
+`CDJ_STRESS`, `CDJ_STRESS_SEED` and the knobs it presets (media latency and
+stalls, MAIN stalls, DSP lag; "Stress mode" below), the power-on faults
+(`CDJ_FLASH_*`, `CDJ_DSP_HPI_*`, `CDJ_DSP_HINT_BUSY_S`, `CDJ_USB_STOP_HELD_S`;
+"Hardware that fails at power-on" below), `CDJ_GUI_RESET` and `CDJ_LINK_CUT`
+("The GUI board's reset line and an open link" below),
 `CDJ_DSP_ABSENT`, `CDJ_USB_ABSENT`, `CDJ_ATAPI_ABSENT`, `CDJ_BUS_TRACE`,
 `CDJ_USBH_TRACE` (the USB host module: registers, packets, DMA),
 `CDJ_PANEL_SCIF_TRACE`, `CDJ_DMAC_TRACE`, `CDJ_WATCH` (writes to a word, with
@@ -1271,7 +1502,7 @@ with channel, SAR, DAR, TCR, CHCR and role), `CDJ_SDHI_TRACE` (every SD
 command; walking the card image's FAT for the block addresses says which
 file a read was -- `runs/nxs-swap/trackload-39-final/fatmap.py` does that)
 and more. The simulator likewise: `BFIN_MAIN_LINK`, `BFIN_GUI_OUTPUT`,
-`BFIN_GUI_COLOR`, `BFIN_PPI_DMA_DELAY`, `BFIN_SPORT_TX_OUTPUT`,
+`BFIN_GUI_COLOR`, `BFIN_PPI_DMA_DELAY`, `BFIN_PPI_SCANOUT`, `BFIN_SPORT_TX_OUTPUT`,
 `BFIN_SPORT_RX_US` (off), `BFIN_LINK_REPEAT_ANNOUNCED` (on: a payload MAIN's
 record still announces is handed over again when the firmware arms for it),
 and the time-base knobs above: `BFIN_TIME_BASE`,
@@ -1298,12 +1529,29 @@ apply. With it:
 - `CDJ_DSP_PCM_TAP=FILE.wav` -- every frame the DSP sends to the DAC, 44.1 kHz
   16-bit stereo on the DSP's own clock; the header is rewritten every second,
   so a run stopped with `taskkill /F` still leaves a valid file;
+- `CDJ_DSP_SPDIF_TAP=FILE.wav` -- the same for McASP2, the S/PDIF transmitter
+  (the coaxial digital out): same file format, same clock, same log lines
+  ("S/PDIF tap frame N ..."). Off unless set. With both taps set, the two
+  outputs of one run can be compared frame for frame; the stock sends the
+  same samples to both, within one LSB of rounding on some frames;
 - `CDJ_C6727_REPORT_S=N` -- a status line every N s of guest time (`ms
   behind` is the core's lag behind the virtual clock now, then its range
   since the last line in us, + behind, and the McASP halves the core has held
   back so far); `CDJ_REPORT=1` adds the exit reports;
 - `CDJ_DSP_AUDIO=1` -- the output on a host voice: `-audiodev ...,id=cdj-dsp`
   if one is given, QEMU's default backend otherwise;
+- `CDJ_DSP_WINDOW_TRACE=1` -- research, off by default: one line per MAIN write
+  to the window's control words (`+0x7b00..+0x7d3f`, `+0x8100..+0x813f`), the
+  write counterpart of `CDJ_DSP_READ_TRACE` (which watches the behavioural
+  model's window, not this core's). A line reads `cdj2000-win: +OFFSET size N =
+  VALUE t=SECONDS pc=PC pr=PR`: the value as written, guest time, the storing
+  instruction's `pc` and MAIN's `pr`, so a write names its writer without a gdb
+  watchpoint (those stop the guest at every hit on this RAM). The words MAIN rewrites all
+  the time are left out (98 % of the lines of a stock run: the rate words
+  `+0x7bc0`, `+0x7bc4`, `+0x7bd4`, and the ones rewritten about 333 times a
+  second, `+0x7bc8`, `+0x7bcc`, `+0x7bd0`, `+0x7bdc`, `+0x7c00` and
+  `+0x7c50..+0x7c60`); `CDJ_DSP_WINDOW_TRACE=all` logs them too. Lines go to
+  `qemu-stderr.log`;
 - `CDJ_C6727_SLACK_US=N` -- hold MAIN while the core is more than N us
   behind the virtual clock (at least 50; 0 never holds it). Unset, the slack
   is one 100 us chunk: on the board MAIN reads the DSP's present, and the core
@@ -1343,6 +1591,49 @@ with `200 press 16.0` (PLAY) in `keys.txt`. `qemu-stderr.log` then shows
 `cdj2000-dsp: control +0x7ba0 command ...` and `position ... (c6727)` lines in
 the model's format.
 
+#### Finding DSP races and timing faults
+
+All off by default; each reports at exit with `CDJ_REPORT=1`.
+
+| variable | does |
+|---|---|
+| `CDJ_C6727_L1P_WATCH=1` or `LO:HI[:PREFETCH]` | logs the first fetch of each 32-byte code line in the range (default `0x10030000:0x1003ffff`, the code MAIN reloads; PREFETCH 4 lines), and every HPI or dMAX store that changes a line already fetched: on the chip the L1P does not snoop, so such a line runs its old words until it is evicted. Eviction is not modelled, so a hit is a candidate, not a proven stale run. |
+| `CDJ_C6727_BREAK=PC[,PC...]` | logs A0..B31, the cycle and the DSP time each time the core reaches an execute packet at PC (up to 8, first 64 hits), and goes on. |
+| `CDJ_HPI_DUMP=DIR` | `iram.bin` and `sdram.bin` at exit (also without `CDJ_REPORT`). `CDJ_HPI_DUMP_SDRAM=MiB` dumps more than the first MiB. |
+| `CDJ_HPI_DUMP_AT=PC` or `SECONDS`, comma-separated | the same dump into DIR (`iram-N.bin`, `sdram-N.bin`) the first time the core reaches PC, or the DSP clock reaches the guest second; the run goes on. |
+| `CDJ_C6727_WPORT=1` | counts two results landing through one unit's write port, or into one register, in the same cycle, and logs the first 32 pairs (the silicon's result is not specified). Load data and compiled code are not checked. |
+| `CDJ_C6727_SDRAM_STALL=READ:WRITE` | constant wait states per SDRAM access (the C6727 has no data cache): the pipeline freezes, so only time moves. Turns `C66X_JIT` off. |
+| `CDJ_C6727_MCASP_STRICT=1` | the McASP keeps its own clock: a half goes out at its deadline whether or not the core acknowledged the one before (counted as late), COUNT2 of the active count word counts frames down between deadlines, and the core runs in 2000-cycle slices with the dMAX served after each. |
+| `CDJ_C6727_DMAX_MBPS=N` | a software dMAX transfer's completion (TCC, interrupt) comes after its bytes at N MB/s, one transfer at a time per engine; the data is copied at once. Turns `CDJ_C6727_IRQ_AFTER_BRANCH` on. |
+| `CDJ_C6727_L1P=1` or `stale`, then `[:AHEAD[:BRIDGE]]` | the chip's program cache: 32 KB, direct mapped, 32-byte lines, with real tags (SPRS268E 2.5). A line that is not there freezes the core for its fill: from SDRAM the EMIF clocks of the timing the program itself writes to SDCR and SDTIMR (4.33: a 16-bit bus, 19 or 23 EMIF clocks of three core cycles each), plus BRIDGE cycles (6, a guess), from internal RAM 2. AHEAD (2, 1 to 4): how many lines past the running one the fetch stages have looked up. With `stale` a cached line runs the words it was filled with until it is replaced or the program invalidates it (L1PISAR, L1PICR); the first 32 such fetches are logged. At exit: fills, cycles, and the lines filled most, each with the line it last replaced. Turns `C66X_JIT` off. |
+| `CDJ_C6727_BUS=1` | the core shares its memory: software dMAX transfers take the times TI measured (SPRU795D Tables 4-1 to 4-15) and hold the SDRAM for their bursts, the core's own SDRAM accesses take their EMIF time (or the constants of `CDJ_C6727_SDRAM_STALL`) and wait for those bursts, as line fills do, and each word the dMAX or MAIN moves in internal RAM costs the core one cycle (the upper bound of a bank conflict). In place of `CDJ_C6727_DMAX_MBPS`. Turns `C66X_JIT` off and `CDJ_C6727_IRQ_AFTER_BRANCH` on. |
+| `CDJ_C6727_LOAD=1` | one line per second of audio: the core's busy share of a McASP half (16 frames, 362.8 us), how many of the 16 frames had gone out when the core stored the last sample of the next half, halves it did not fill or stored into while they went out, and the line fills per half. |
+| `CDJ_C6727_IRQ_AFTER_BRANCH=1` | take an interrupt as soon as no branch is in flight, instead of five packets after the last branch. The stock waits for a sector copy in a loop (0x80037FC8) whose branches never leave five free packets, so under the stricter rule a copy that takes time never completes. `=0` keeps the stricter rule with `CDJ_C6727_DMAX_MBPS`. |
+| `CDJ_C6727_MHZ=N` | the core clock (default 300). |
+
+A run with the deck's figures, for instance:
+
+```
+--env CDJ_C6727_MCASP_STRICT=1 --env CDJ_C6727_L1P=stale --env CDJ_C6727_BUS=1 \
+    --env CDJ_C6727_MHZ=271 --env CDJ_C6727_LOAD=1
+```
+
+271 MHz is what the 4.33 program sets the PLL to if the DSP's clock input is
+16.9344 MHz (384 x 44.1 kHz): PLLM 16, and its SDRAM refresh count (705) is the
+usual 7.8 us at a third of that. Not modelled: SDRAM refresh (under 1 %), the
+crossbar's own latency beyond BRIDGE, and which fetches past a taken branch the
+chip drops.
+
+#### The behavioural DSP model's limits
+
+Without `CDJ_DSP_CORE=c6727` the board runs the behavioural DSP model. It
+answers MAIN's commands, not the DSP program, and is fast; use the real core
+for anything about audio. Known differences from the real core:
+
+- a hot cue pad pressed while paused does not start playback;
+- SEARCH >> with BEAT JUMP OFF leaves the stream looping (`0x01020100`) with
+  the position standing.
+
 ### Media read speed
 
 Both media models hand read data over as fast as the host reads the image
@@ -1359,6 +1650,7 @@ exactly:
 | `CDJ_SD_READ_BPS=N` | the card's read rate, bytes per second of guest time. Each 512-byte block reaches the SDHI buffer 512/N s after the command, or after the previous block was drained (never sooner than the model's own 20 us, so N above 25 600 000 changes nothing). Writes are not limited. `boot_vm --sd-read-bps N` sets it. |
 | `CDJ_USB_READ_BPS=N` | the stick's read rate: each bulk IN packet the stick answers is held size/N s before it lands in the pipe's buffer, and the pipe reads busy meanwhile. The 13-byte CSW is held too, as it is on the wire; control transfers on the DCP are not. `boot_vm --usb-read-bps N` sets it. |
 | `CDJ_READ_LOG=1` | one line per burst of reads on either medium, a burst ending after 50 ms of guest time without data: `cdj2000-sd: reads t=12.380224..16.337157 (3.957 s): 3739136 bytes, 794 commands, 3.593 s added by the rate`. Commands are CMD17/CMD18 on the card and READ(10) on the stick (INQUIRY and the like count bytes, not commands). `=2` also prints every read command with its block address and guest time, `cdj2000-sd: read CMD18 block 0x513796 x8 t=25.212202`; walking the image's FAT for those addresses names the file. |
+| `CDJ_USB_XFER_LOG=1` | one line per mass-storage command on the stick, from its CBW on the wire to its CSW in the buffer, with the RTOS task and the code that issued it, and a line per task at exit; see "Who reads the stick" below. |
 
 A value that is not a plain decimal number stops the board (`CDJ_SD_READ_BPS:
 not a number of bytes per second: 2M`): a typo that quietly meant "no limit"
@@ -1414,6 +1706,257 @@ The card's mount moves the scenario's later steps by 4 s (library at 16 s
 instead of 12 s); the stick is mounted during boot, before the GUI asks, so
 there the steps move by about 1 s. With no rate set, the stock scenario's step
 times are the same as before the change (12, 16, 19, 21, 25, 25, 27, 39 s).
+
+### Stress mode (`CDJ_STRESS`)
+
+The emulator is kinder than a deck: its media answer a read command at once,
+MAIN under `-icount` takes the same nanoseconds for every instruction with
+nothing else on its bus, and the DSP keeps whatever pace the host gives it. A
+race the firmware loses on a deck now and then is never lost here. Stress mode
+puts that unkindness back, reproducibly. Everything is off by default, and off
+costs nothing: no timer, no draw, the old timing exactly.
+
+```
+CDJ_STRESS=heavy CDJ_STRESS_SEED=7 python -m tools.cdj_main.boot_vm --cosim ...
+python -m tools.cdj_main.twoboard NAME ... --env CDJ_STRESS=light --env CDJ_STRESS_SEED=3
+```
+
+| variable | does | light | heavy |
+|---|---|---|---|
+| `CDJ_STRESS` | `off` (or unset), `light` or `heavy`: sets each knob below that is not set to the level's preset. A knob that is set wins, `0` included, so `CDJ_STRESS=heavy CDJ_MAIN_STALL=0:0` is heavy without MAIN stalls | | |
+| `CDJ_STRESS_SEED` | decimal seed of every draw, default 1. Each user draws from its own stream (`sd`, `usb`, `main`), so more reads on the stick do not move the card's draws or MAIN's stalls | | |
+| `CDJ_SD_LATENCY_US`, `CDJ_USB_LATENCY_US` | each read command (CMD17/CMD18, READ(10)) waits a further 0..N us, uniform, before its first data reaches the driver; on top of `CDJ_*_READ_BPS` | 1000 | 3000 |
+| `CDJ_SD_STALL`, `CDJ_USB_STALL` | `EVERY:MS`: one read command in EVERY, on average, waits a further 1..MS ms: the pause of a worn card or a stick's garbage collection. Each stall prints a line: `cdj2000-usb: stress: read READ(10) block B xN stalled MS ms t=T` | 200:20 | 50:150 |
+| `CDJ_MAIN_STALL` | `EVERY_US:MAX_US[:any]`: every 1..2xEVERY us of guest time MAIN executes nothing for 1..MAX us while guest time runs on. A stall waits until MAIN could take an interrupt of the highest level (SR.BL clear, IMASK below 15); `:any` stalls anywhere. Needs `-icount` (`--cosim`); ignored with a warning otherwise | 10000:200 | 2000:1000 |
+| `CDJ_C6727_LAG_US` | the real DSP core (`CDJ_DSP_CORE=c6727`) runs at least N us behind MAIN's clock, so its answers in the shared RAM come that much later. A `CDJ_C6727_SLACK_US` below N plus 0.1 ms (one chunk) is raised to that | 2000 | 25000 |
+| `CDJ_C6727_SLACK_US` | the existing upper bound (above): with the lag, the core is between LAG and SLACK behind, wherever the host puts it | 10000 | 40000 |
+| `CDJ_LINK_TX_US` | the existing MAIN-to-GUI frame time (above); 180 us is a 64-byte record on the SPORT wire | | 180 |
+| `CDJ_USB_NAK` | `EVERY`: one bulk IN token in EVERY on the stick is NAKed; the USB module tries again a frame (1 ms) later, as the hardware does, and that try draws again | | |
+| `CDJ_USB_HALT` | `EVERY`: one CSW in EVERY is answered with a STALL. The driver has to clear the halt (CLEAR_FEATURE ENDPOINT_HALT, then BUF on the pipe); its next IN gets the CSW (BOT 5.3.3). A driver that sends the next CBW instead drops it. Each prints `cdj2000-usb: stress: CSW tag T on pipeN answered STALL t=T` | | |
+| `CDJ_USB_SHORT` | `EVERY`: one READ(10) of two blocks or more in EVERY reaches the stick one block shorter, so the stick pads the last block and its CSW has a residue of 512 (a short read, BOT case Hi > Di). Each prints `... READ(10) block B xN one block short t=T` | | |
+| `CDJ_USB_READ_ERROR` | `EVERY`: one READ(10) in EVERY fails: the stick gets an LBA past its end, pads the data stage and answers CSW status 1; the REQUEST SENSE that follows answers MEDIUM ERROR, UNRECOVERED READ ERROR (03/11/00). Each prints `... READ(10) block B xN fails, sense 03/11/00 t=T` | | |
+
+No preset sets a media read rate: none has been measured on a deck
+(see "Media read speed"), so set `CDJ_SD_READ_BPS` / `CDJ_USB_READ_BPS`
+yourself for a slow medium. A value that does not parse stops the board, as
+for the rates: a stress run that quietly ran without stress reads like a
+clean one. (The two older switches in the table, `CDJ_C6727_SLACK_US` and
+`CDJ_LINK_TX_US`, are not checked: a typo there reads as 0.)
+
+The four USB faults (`CDJ_USB_NAK`, `_HALT`, `_SHORT`, `_READ_ERROR`) are in
+no preset: each takes the stock driver down an error path rather than only
+slowing it, so a run asks for them by name, e.g.
+`CDJ_USB_NAK=20 CDJ_USB_HALT=200 CDJ_USB_SHORT=500 CDJ_USB_READ_ERROR=2000`.
+`0` or unset is off, and off is the old transport exactly. Each draws from a
+stream of its own (named after the knob). The stick stays QEMU's
+`usb-storage`; the module only changes a CBW on its way out and a sense on its
+way in, so what the stick answers is what a stick with that command would
+answer. With `CDJ_REPORT=1` the run ends with the counts:
+`cdj2000-usb: stress: injected N NAKs on bulk IN, N halts on a CSW (N CSWs
+read after the clear, N dropped), N short reads, N read errors (N senses made
+03/11/00)`.
+
+What the board prints: one line with the level, the seed and every knob in
+effect, presets marked (`cdj2000-stress: heavy, seed 7: CDJ_SD_LATENCY_US=3000
+(preset) ... CDJ_C6727_SLACK_US=30000 ...`, the slack here set by hand), a line per medium with what its
+reads get, a line for MAIN's stalls and every 10 s of guest time a summary
+(`cdj2000-stress: main t=T: N stalls, S s of T stalled`), the DSP lag in the core's own line, and the stall count at the end
+of each `CDJ_READ_LOG` burst.
+
+How the MAIN stall works, and why this one. Under `-icount` the virtual clock
+is the instruction count times 2^shift plus a bias; QEMU raises the bias
+itself when an idle vCPU under `sleep=off` skips to its next timer. A stall
+raises it the same way while the vCPU is between two slices
+(`patches/qemu-icount-advance.patch` exports that step as
+`icount_advance()`), so guest time stays monotonic and every timer still
+fires in order, the ones that fell due in the stall right after it. To the
+firmware the CPU was away: the RTOS tick, the DSP, the media and the GUI link
+went on, their interrupts are pending, every task is late. That is what a
+deck's cache misses, SDRAM waits and DMA on the bus do to it. Delaying the
+tick interrupt alone was the other candidate; it leaves every task's CPU
+budget as it was. A stall never lands where MAIN runs fully masked
+(SR.BL set or IMASK 15): on the deck such a section is a few instructions,
+and stretching it by a millisecond makes a state the hardware cannot reach,
+an exception handler or a critical section that lasts a millisecond.
+`:any` keeps the old behaviour for comparison. Changing `-icount` shift on the fly would slow MAIN
+smoothly, but only in factors of two, and needs the same kind of patch.
+
+Reproducibility. With the same seed and binaries the injection is the same
+for the same guest behaviour: MAIN's stalls land at the same guest times, and
+the n-th read command of a medium gets the same latency and stall. The run as
+a whole is not bit-exact: the GUI simulator and the DSP thread keep their own
+pace against the host, as they do without stress. So a failure found with a
+seed is worth re-running with the same seed a few times, and then with
+neighbouring seeds.
+
+First use, 22.11.2026 (stock MAIN 4.33 and GUI 4.20, two clones of the
+`aconcert` card as stick and SD card, 31 LOADs and source switches in
+300 guest seconds, `cosim_scenario` with the DSP model, 22 runs). MAIN
+stopped in its fatal-exception loop (an address error in a heap walk) in 6
+of them, always at a source switch or the LOAD after one: 4 of 5 with
+`CDJ_STRESS=heavy` and the MAIN stall allowed anywhere (`:any`), 1 of 4 with
+the stall kept out of masked sections, 1 of 7 with media stress alone
+(`CDJ_MAIN_STALL=0:0`), 0 of 4 with MAIN stalls alone and 0 of 1 without
+stress. So the media part is enough to make it; the stall that may land
+inside a masked section makes it far more frequent, which is why stalls are
+now kept out of such sections by default. The crash itself is the
+firmware's to explain: a block on the free list of the export-database
+heap has its two header words overwritten.
+
+### The GUI board's reset line and an open link (`CDJ_GUI_RESET`, `CDJ_LINK_CUT`)
+
+MAIN can reset the GUI board: bit 5 of its port 0xfff10048, active low. Without the switch the emulator keeps the bit
+and nothing happens on it, so a GUI that MAIN gave up on stays as it is. Both switches need `--cosim` and are off by
+default; they are for the CDJ-2000 pair (the NXS board's line is not known).
+
+| variable | does |
+|---|---|
+| `CDJ_GUI_RESET=1` | the line reaches the GUI simulator: while it is low the board stands still, and when MAIN lets go it boots again, in the same guest time. QEMU prints `cdj2000: GUI reset line low at t=...`, the simulator `the board starts anew at guest t=...` |
+| `CDJ_LINK_CUT=FROM:TO[:requests\|:records]` | what the boards send each other between guest seconds FROM and TO is lost: both ways, only GUI to MAIN (`requests`) or only MAIN to GUI (`records`). TO 0 is for good. The reset line is not cut: for the whole flat cable open, leave `CDJ_GUI_RESET` off |
+
+Who does what (stock 4.33 MAIN, 4.20 GUI):
+
+* the boot ROM drives the line low and raises it within microseconds, so every start of MAIN starts the GUI too;
+* after that only MAIN's link task pulls it, after 2334 passes of 3 ms without an answer (7 s), for one tick, and again
+  every 7 s while the GUI stays silent. A MAIN that hangs before its RTOS, or in the update mode, never does;
+* the GUI shows E-8709 by its own clock: 10 000 ticks without a first record, 5000 without a further one.
+
+A cycle of resets shows on the glass: black, the logo or the play screen, "Wait", `E-7023: GUI CPU ERROR`, depending on
+what gets through before the next one. A steady E-8709 means that no reset reaches the GUI: MAIN does not run its link
+task at all, or the reset line is open together with the records.
+
+Both switches work with `CDJ_COSIM_FAST=1`; the restarted simulator goes on in the same shared memory.
+
+`CDJ_MAIN_POKE` stops MAIN where a test needs it: before its RTOS a branch to itself (0x0009affe) over a function's first
+word is enough. Later that only stops one task and the link goes on; the CPU stands still with every interrupt masked
+first (0x400ee0ff, then 0x0009affe in the next word). With `CDJ_MAIN_POKE_EVERY_MS=0` the words are written once.
+
+A reset of MAIN itself (an exception with SR.BL set; the SH7764 has no manual reset, its manual sends the watchdog down
+the power-on path too) needs `--qemu-arg=-action --qemu-arg=reboot=reset`, because `boot_vm` ends the run otherwise. SDRAM
+and the flash keep their contents over it; the port register, the DMAC and the link's receiver do not, so the GUI is
+reset with MAIN and the link comes up again.
+
+Limits: the restarted GUI boots the image the run was started with, also if its firmware has rewritten the flash since
+(the flash's contents themselves are kept); the other MAIN peripherals keep their registers over a reset of MAIN;
+the frame archive counts from f000001 again after a restart, sort it by the time in the name; `cdj-gui-run` does not
+model the line and says so.
+
+### Hardware that fails at power-on
+
+The board model is a player in good order: no key is stuck, the DSP answers at
+once, and a flash sector is erased in half a millisecond. These switches take
+that away, to see what a firmware does on a player that is not. All are off by
+default, and off changes nothing. They are for the CDJ-2000 (`cdj2000-main`);
+the board and DSP faults are ignored with a warning on the NXS profile. A value
+that does not parse stops the board. Example, a deck whose flash needs 5 s for
+an erase and whose power goes in the middle of one:
+
+```
+CDJ_FLASH_ERASE_MS=5000 python -m tools.cdj_main.boot_vm --cosim --firmware flash.bin ...
+CDJ_FLASH_CUT=erase:0x3e0000:50 CDJ_FLASH_SAVE=$PWD/cut.bin python -m tools.cdj_main.boot_vm --cosim ...
+CDJ_FLASH_WEAK=<the range the cut printed> python -m tools.cdj_main.boot_vm --cosim --firmware $PWD/cut.bin ...
+```
+
+**The board** (`emulator/qemu/cdj2000_faults.c`; each prints when it acts)
+
+| variable | does |
+|---|---|
+| `CDJ_USB_STOP_HELD_S=S` | the USB STOP key's line (port I bit 1, active low) is held for the first S guest seconds. Unlike `CDJ_NO_PANEL`, which reads the same bit low for good and also stops the panel, the panel keeps sending |
+| `CDJ_DSP_HINT_BUSY_S=[FROM:]TO` | the DSP's HINT line reads high ("no answer") from guest second FROM (0) to TO; TO < 0 is for good |
+| `CDJ_DSP_HPI_HANG=1` | no DMA into the DSP's host port ever ends (DE stays, TE never comes); the CPU runs on |
+| `CDJ_DSP_HPI_STALL=FIRST:COUNT:RELEASE` | DMA number FIRST into the host port, counted from power-on, and the COUNT - 1 after it (< 0: all) stop on a bus cycle whose ready never comes. The SDRAM shares that bus, so the CPU hangs at its next access to either; it then stands at `0xbb000000` with interrupts blocked while guest time and the GUI run on. FIRST 0: the DSP is dead from power-on. RELEASE 1: the DSP's RESET pin, low with the channel stopped, ends the cycle and the DSP boots again; 2: it ends the cycle, the DSP stays dead; 0: it does nothing. Wins over `CDJ_DSP_HPI_HANG` |
+| `CDJ_DSP_RDY_ALWAYS=1` | a wait register of area 3 (CS3WCR) with IW = 0 changes nothing. Without it, IW = 0 takes the ready pin out, as the manual says: an access to a dead host port then ends by itself, reads give junk and writes are lost |
+| `CDJ_DSP_BOOT_LOG=1` | logs the DSP's boot pins and RESET |
+
+**MAIN's flash** (`patches/qemu-pflash-cfi02-faults.patch`). Any of these
+switches puts the chip on its slow path: while it is busy, reads give the status
+(DQ7 inverted, DQ6 toggling, DQ5 after a failure, DQ3 in an erase) and commands
+are ignored.
+
+| variable | does |
+|---|---|
+| `CDJ_FLASH_TIMING=typ\|max` | the data sheet's times, typical or longest: sector erase 0.7 s / 15 s, word program 11 us / 360 us. Before an erase the chip programs the whole sector to 0, which the erase time does not include |
+| `CDJ_FLASH_ERASE_MS=N`, `CDJ_FLASH_PROGRAM_US=N` | a sector erase, a program command takes N, in the worn area |
+| `CDJ_FLASH_ERASE_FAIL=hang\|dq5\|noop`, `CDJ_FLASH_PROGRAM_FAIL=...` | in the worn area the operation never ends; ends with DQ5 and waits for a reset command; or ends well with nothing done. With `dq5` an erase leaves the sector at 0, a program the word as it was |
+| `CDJ_FLASH_SLOW_FROM=FROM[:TO]` | the worn area, as chip offsets. Default: the whole chip |
+| `CDJ_FLASH_WEAK=FROM:TO[:PERMILLE[:SEED]]` | bits in that range read back differently from one read to the next, PERMILLE of them (repeatable). An erase that completes heals the sector |
+| `CDJ_FLASH_CUT=erase:OFFSET[:PERCENT]`, `program:OFFSET[:PERCENT]`, `time:S` | the power goes PERCENT (50) of the way through the first erase of that sector or program of that word, or at guest second S. QEMU ends there |
+| `CDJ_FLASH_SAVE=PATH` | writes the 4 MiB chip at the end of the run, or as the cut left it. Boot it with `--firmware`. The cut's log line prints the `CDJ_FLASH_WEAK` range to go with it |
+| `CDJ_FLASH_LOG=1` | one line per erase and program run, with times |
+
+**The GUI's flash** (`patches/20-gdb-17.2-cfi-faults.patch`, passed with
+`--gui-env`): `BFIN_CFI_ERASE_MS`, `BFIN_CFI_PROGRAM_US`,
+`BFIN_CFI_ERASE_FAIL=hang|dq5`, `BFIN_CFI_PROGRAM_FAIL=hang|dq5`,
+`BFIN_CFI_CUT=erase:OFFSET|program:OFFSET`, the same ideas for the whole part.
+The cut leaves the sector at 0 or the word half programmed, ends the simulator
+and writes `BFIN_CFI_DUMP`.
+
+Where the numbers come from, and what is not known:
+
+- The chip on the MAIN board is not identified. The firmware never asks for its
+  ID; its commands and its sector map (63 x 64 KB and 8 x 8 KB, top boot) are
+  those of the Am29LV320DT class. The times above are that part's data sheet
+  (AMD 23579, the S29AL032D sheet agrees), not a measurement of a deck.
+- What a cut leaves in a sector is a guess that follows the order the data sheet
+  gives: words programmed to 0 first, then more and more bits back at 1. The
+  sheet only says that an interrupted operation has to be started again.
+- That the SDRAM hangs with a stuck host-port cycle, and what an access gives
+  with IW = 0, are read from the SH7764 manual (section 11, 11.4.14), not
+  measured.
+- A MAIN that polls for good (a stuck DMA, an erase that never ends) runs far
+  slower than one that works: 7 to 18 s of wall clock per guest second with
+  `--cosim`. The GUI shows its error at about 15 guest seconds, so give such a
+  run `--seconds 420`.
+- With `CDJ_DSP_CORE=c6727` the RESET pin does not restart the core, so
+  RELEASE 1 is of use only with the behavioural DSP. A dead DSP may still raise
+  its interrupt line.
+- The GUI's first-stage loader in sector 0 is not emulated: `--gui-flash` starts
+  from the boot stream at 0x10000, so a GUI flash that a cut has damaged shows
+  whether the stream still parses, not what the loader would do.
+
+### Who reads the stick (`CDJ_USB_XFER_LOG=1`)
+
+`CDJ_USB_XFER_LOG=1` prints one line per mass-storage command on the USB
+host, and a table per task when the machine exits:
+
+```
+cdj2000-usb: xfer t=37.136920..37.143877   6.957 ms rate   6.848 ms READ(10) lba 0x198e6 x8 4096 B status 0 task PlayerTASK sp 04fdee08 pc 0412d90c pr 0412dabe calls 0412e532,0412be28,0412f806,..04286892,04250cf0,0437bc38,04c06fa4,0428981e
+cdj2000-usb: xfer task RdMngExeUSB_TASK           2613 commands   13480960 B busy   22.255 s rate   21.837 s
+cdj2000-usb: xfer task PlayerTASK                  143 commands     499712 B busy    0.854 s rate    0.836 s
+```
+
+- `t=` is the guest time the CBW went on the wire and the time its CSW reached
+  the pipe's buffer; the next figure is that span, `rate` the part
+  `CDJ_USB_READ_BPS` added (0 without a rate).
+- The op is the SCSI command; READ(10) and WRITE(10) give the first block and
+  the block count, so a walk of the image's FAT names the file. The bytes are
+  the CBW's length less the CSW's residue; `status` is the CSW's (1: check
+  condition, e.g. the unit attention after a reset).
+- `task` is the RTOS task whose stack holds r15 when the CPU writes the CBW
+  into the FIFO. The stacks come from the application's task records in SDRAM,
+  as for the stack report (`CDJ_REPORT=1`); `-` is no task: an interrupt stack,
+  the loader, or no CPU at all (qtest). `pc` is the instruction that wrote the
+  CBW's first word, `pr` the return register, `sp` r15, and `calls` the words
+  from r15 to the top of the task's stack (2 KB without a task) that point
+  just after a JSR, BSR or BSRF: the 3 nearest (the USB and file-system
+  layers), `..` when some were left out, and the 5 outermost (the code that
+  asked for the read). It is a stack scan, not an unwinder, so a stale return
+  address in an unused slot can slip in.
+- The task table adds up the commands, bytes, span and rate time of each task.
+  One command is on the wire at a time (bulk-only), so the spans of all tasks
+  add up to the time the stick was busy.
+- Most reads of stock 4.33 are made by `RdMngExeUSB_TASK`, the read manager:
+  the file API posts a request to its mailbox and waits, so for those the
+  requester is not on the stack; the file (from the LBA) and the time tell it.
+  Code that calls the file system itself (`TotalCnt_MainTASK`, `PlayerTASK`)
+  shows up under its own name. Pages are read again whenever asked for: in
+  one run with a slow stick `PlayerTASK` read one 4 KB page of
+  `export.pdb` 37 times in 6 s, and the same pages by two other tasks.
+- The model's own cost per command is about 0.1 ms on top of the rate (a 4 KB
+  READ(10) at `CDJ_USB_READ_BPS=600000` takes 6.95 ms, 6.85 ms of it the
+  rate's), so the stick's time is the rate's, as set: the port is high speed
+  (service manual RRV3999, block diagram: "USB Full/High Speed I/F"; the
+  driver sets HSE and QEMU's stick enumerates at high speed).
 
 ### Two CDJ-2000 decks on one Pro DJ Link
 
@@ -1475,6 +2018,36 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
   packets). In 25 s it matches the other deck's tempo (rate = its actual BPM over the follower's own) and locks the beat phase to about 10 ms. Scripts:
   `runs/exp/sync_probe4.py OUT PORT_B SELECTOR [SECONDS] [ADDR=VALUE ...]` (e.g. `0x04C0849C=1`), `runs/exp/sync_follow.py OUT PORT_A PORT_B PLAYER_A` (changes deck A, prints B's rate and
   the beat-phase offset from `OUT/hub/link.pcap`). A selector equal to the follower's own number gives a rate of 0.
+- **Peer power cycle (`tools/cdj_main/peer_power.py`).** `scripts/two-decks.sh` and `cosim_scenario` leave `boot_vm.pid` and
+  `argv.json` in each deck's output directory. `python -m tools.cdj_main.peer_power off OUT/b` sends SIGKILL to that deck's
+  whole process group: MAIN, the GUI simulator and the launcher stop on the spot, so no goodbye is sent, the guest closes no TCP
+  connection (no FIN, no RST) and a request the other deck half sent to its NFS / dbserver is never answered. `on` starts the
+  same deck again (same card image, `--link-mac`, ports, flags; cold boot) in `OUT/b-on1` and waits until it has announced
+  itself on the hub, printing the player number it had and the one it takes; `cycle --gap S` does both. A `--sync` hub lets
+  the deck that stays run on while the other is away, and gives the one that boots again an offset so that its clock starts at
+  0 in the others' time (events `rejoin` in `events.jsonl`). The hub's end-of-life behaviour changes only after a deck has
+  left mid-run: the deck that stays is then granted 200 ms past its own time instead of "never held again", because a grant
+  cannot be taken back and a deck that boots again must be able to hold it. Not modelled: the PHY link going down on the
+  other deck's side (the hub keeps every link up), and the real boot time.
+- **Deck watchdog (`tools/cdj_main/deck_watchdog.py`).** `python -m tools.cdj_main.deck_watchdog --out OUT/a --port 7200
+  --hub OUT/hub --mac 02:00:00:00:00:02 --probe-key 19.4` (add `--tick-word 0x04FC45EC`, the RTOS tick counter of 4.33, to read it with each pc sample) watches one deck for `--window` seconds (20) and says `running`,
+  `gui_blocked` (MAIN still sends link frames / feeds the DSP, but the frame is static and the key probe changes nothing;
+  `where` tells whether MAIN's GUI records stopped or the board stopped drawing), `main_stopped` (the machine runs, MAIN sends
+  nothing), `machine_stopped` (QEMU paused or silent, or nothing moves; `waiting_on_hub` when the deck only waits for the
+  other deck's promise) or `dead`. Signals: the census lines and the DSP event counter in `qemu.err`, the GUI frame file
+  (`runs/tmp-PORT/vm-frame-PORT.ppm`), this deck's frames in `hub/link.pcap`, the HMP monitor (PORT+1) and MAIN's pc over the gdb
+  stub (a few samples, each halts the guest for a moment and detaches). One summary line on stdout (or the JSON object with
+  `--json`), always `OUT/watchdog.json`, exit status 0 / 1 / 2 / 3 / 4 in the order above. A paused deck shows a static
+  screen, so a static frame alone is only called blocked when the GUI records have also stopped or a key probe fails.
+  `scripts/peer-power.sh OUT PORT_A PORT_B` runs the whole scenario: A plays, B loads A's track over LINK and plays, B is
+  cut and powered on, A is watched before, during and after.
+  **Kept decks need `CDJ_NO_PARENT_WATCH=1`.** `cosim_scenario --keep` exits and leaves the machine to run on, but `boot_vm`
+  polls its parent's pid (no lifeline pipe from a launcher that is not its own parent) and shuts the deck down with
+  "launcher pipe closed"; every watchdog verdict is then `dead`. `two-decks.sh` and `peer-power.sh` export it. `peer_power on`
+  needs nothing of its own: it starts `cosim_scenario --manual --keep`, which stays alive as long as the deck does, and it
+  inherits the variable anyway. For a hand-started `--keep` deck, set it yourself (or use `nohup`).
+  The watchdog does not need the HMP monitor: `boot_vm --frames` holds the only connection, so a silent monitor is read as
+  "stuck" only when the gdb stub (which `--pc-samples` uses) is silent as well.
 - `--replay CAPTURE.pcap` plays a real deck's traffic into the segment instead
   of a second emulated deck (`--replay-renumber 1:2` when the capture's player
   number collides with the emulated one). A recording cannot serve media, so
@@ -1482,6 +2055,72 @@ python -m tools.cdj_main.cosim_scenario --card $H/cardB.img --playlist-row 4 --t
 - The hub and `CDJ_NETSIM` use POSIX sockets and `poll()`, like `CDJ_COSIM`;
   on Windows `CDJ_NETSIM` refuses to start. The NXS machine keeps its own
   Ethernet (RTL8201FL) as before.
+
+### A switch's faults on the segment
+
+`tools/cdj_main/link_impair.py` is the `--sync` hub above with a rules file
+(JSON, read again whenever it changes, so it can be edited while the stand
+runs). A frame deck X sent at guest time t reaches each other deck at t plus a
+delay, possibly twice or not at all, as through a busy or slow switch: delay
+and jitter, loss, reordering (a delay longer than the next frame's gap), a
+duplicate, a port that is not forwarding yet. A delay is never negative, so the
+lock-step stays valid.
+
+```sh
+H=runs/link/impair; mkdir -p $H
+cat > $H/rules.json <<'EOF'
+{"rules": [
+   {"from": 40, "to": 46, "src": "A", "port": 50002, "drop": 1.0},
+   {"src": "any", "port": 50001, "delay_ms": [20, 120]},
+   {"dst": "B", "from": 0, "to": 12, "drop": 1.0},
+   {"src": "B", "port": 50002, "dup": 0.5}
+ ]}
+EOF
+python -m tools.cdj_main.link_impair $H --decks 2 --listen unix:$PWD/$H/hub.sock --impair $H/rules.json &
+# then the two decks exactly as above, with --link-hub=sync:unix:$PWD/$H/hub.sock
+```
+
+The example loses deck A's status for six guest seconds, makes every beat
+packet 20..120 ms late (jittered), keeps B's port from forwarding for its first
+12 s, and sends half of B's status packets twice.
+
+- Rule fields, all optional: `from` / `to` (guest seconds of the sender's
+  frame, `to` exclusive), `src` / `dst` (`A`, `B`, `C` by the MAC's last byte
+  02 / 03 / 04, or `any`), `port` (50000..50002), `type` (the Pro DJ Link
+  packet type at 0x0A, e.g. 40 beats, 10 status), `proto` (`tcp` / `udp`),
+  `sport` / `dport` (any IPv4 TCP or UDP frame's own ports, so the dbserver and
+  NFS replies from port 2049 can be hit too), `min_len` (frame length from, to
+  leave a TCP stream's empty ACKs alone), `drop` (probability), `dup`
+  (probability of one extra copy, `extra_ms` later, default 7), `delay_ms`
+  (`[min, max]` uniform, or one number), `name` (for the counters).
+- Every matching rule applies in order; a drop ends it. `--seed` fixes the
+  draws. The counters per rule go to `impair.json` and `summary.json`; a
+  rules file that does not parse leaves the last good rules in force and
+  writes `rules-error` to `events.jsonl`.
+- Tests: `tests/test_link_impair.py` (the rules, a reload, two decks on a real
+  socket); no emulator needed.
+
+**A deck switched off.** `{"off": "A"}` (optionally with `from` / `to`, no
+other fields) is deck A powered off as the rest of the segment sees it: the
+link of its switch port is down. Nothing A sends gets onto the wire, so its
+keep-alives, status and beats stop, in `link.pcap` too; nothing reaches A, so
+no ARP request for its IP is answered and no TCP or NFS request to it gets a
+reply or a reset. Frames addressed to A still reach the other decks, as a
+switch that has flushed A's MAC floods them. `events.jsonl` gets `port-down`
+(and `port-up` when `to` passes) with the guest time of A's first frame lost,
+which is the moment to measure the others' reaction from. A's emulator runs on
+and stays in the lock-step, so the hub never stalls and `to` can bring the port
+up again (a replug, not a cold boot).
+
+```sh
+echo '{"rules": []}' > $H/rules.json          # start, load A's track on B over LINK, play
+echo '{"rules": [{"off": "A"}]}' > $H/rules.json    # A off from its next frame
+grep port-down $H/events.jsonl
+```
+
+For a power cut with a cold boot afterwards, end the deck's process instead.
+`{"off": "B", "to": 12}` is the link-down form of a late port (both directions
+blocked); `{"dst": "B", "to": 12, "drop": 1.0}` blocks only what goes to B.
 
 ### Two NXS decks on one Pro DJ Link
 
@@ -1524,6 +2163,29 @@ python -m tools.cdj_main.nxs_vm runs/nxs-b --seconds 600 --lightweight \
 - **A Linux peer on the segment** (another emulator's NIC through a stream
   or dgram netdev) needs the EtherC to pad its short frames: its ARP
   replies are 42 bytes.
+
+### Real CDJ-2000 decks and ShowKontrol
+
+A real CDJ-2000 on 4.34 (a stock 4.33 deck has not been tried) unicasts its status (UDP 50002) only to the peers it
+took from keep-alives, and it does not take ShowKontrol (R27 announces itself
+as device 177 or 190): the decks' keep-alive peer count (byte 0x30) stays at
+the number of players, and ShowKontrol says no status packets arrive. A
+keep-alive with a low device number from the same machine is taken, and the
+status then reaches ShowKontrol too (players OK, track, BPM; 26.10.2026):
+
+```sh
+python -m tools.cdj_main.link_keepalive                 # the one 169.254.x.x interface, device 5
+python -m tools.cdj_main.link_keepalive --iface en24 --device 6
+python -m tools.cdj_main.link_keepalive --ip 169.254.250.8 --mac 00:e0:4c:27:26:98   # where there is no ifconfig
+```
+
+Leave it running next to ShowKontrol; it prints each device it hears with the
+count that device announces (3 with two players means this one is taken).
+Ctrl-C or `kill` stops it. A deck forgets a sender whose keep-alives stop
+arriving (a Wi-Fi bridge that dropped every other one made a deck stop sending
+status for 16 s and then drop its loaded track), so keep this on a wired link. With status flowing, ShowKontrol still opened
+no TCP connection to the decks, so it does not ask a CDJ-2000 for metadata or
+waveforms.
 
 ## USB-B: a computer on the rear socket (CDJ-2000)
 
@@ -1595,6 +2257,51 @@ timing. Tests: `tests/test_usb_m66291.py` (the chip alone),
 `tests/test_usbb_host.py` (the host against a stand-in), and
 `tests/test_usbb_firmware.py` (the real MAIN, skipped without firmware and a
 built emulator).
+
+### A DJ program's side: `hid_host` (descriptor, handshake, reports, bridge)
+
+`tools/cdj_main/hid_host.py` is a host that does what rekordbox, Traktor, Serato or
+djay do once the deck is in CONTROL MODE, on top of `usbb_host` (same
+`CDJ_USBB_HOST` port):
+
+```sh
+python -m tools.cdj_main.hid_host --port 5990 --seconds 120 --jsonl runs/hid.jsonl
+# with the deck's panel channel, press keys and watch the reports change:
+CDJ_INPUT_PORT=5984 ...   # on the emulator side, as above
+python -m tools.cdj_main.hid_host --port 5990 --panel-port 5984 \
+  --press link@100 --press 17.0@110 --press 16.1@140:300 --seconds 170
+```
+
+* It prints the VID/PID, the endpoints, the HID report descriptor (hex and decoded:
+  report sizes and usages).
+* Stock identity (08E4:014A): no handshake; the 20-byte input report is read as it
+  comes and every change is printed byte by byte with the bits set (`+`) and
+  cleared (`-`). The USB-MIDI endpoint's SysEx replies are printed too.
+* NXS2 identity (2B73:0005): the handshake runs by itself (deck
+  0x11, host 0x12, deck 0x13 with its HashA checked against the public recipe,
+  host 0x14, deck 0x15) and an all-zero report goes out every 0.4 s from the 0x12
+  on. `--handshake off|on` overrides the choice by identity.
+* Output reports: `--out HEX` once (after the ack when there is a handshake);
+  `--play FILE --rate 125` sends a file of back-to-back 64-byte records (`--record N`
+  for another size) at a steady rate, after the ack. The file is read as data.
+* `--jsonl FILE` logs every report with its time; `--json` prints a summary.
+* `--bridge uhid` (Linux only, needs /dev/uhid): the deck becomes a HID device of
+  that computer with its own descriptor and VID/PID; its input reports are passed
+  on, and what the computer writes goes to the deck's OUT endpoint.
+
+What works where: everything but `--bridge` is plain sockets (Linux, macOS,
+Windows). A virtual HID device needs a kernel driver, which only Linux has built
+in (`/dev/uhid`); on macOS a DriverKit extension or an Apple-granted entitlement is
+needed, on Windows a Virtual HID Framework driver (or USB/IP, as in P2GR's
+`usbip_server.py` in cdj-nxs2-qemu). Neither is done here, and the bridge was not
+run against a kernel (the framing and the event numbers are checked against
+linux/uhid.h and the host tests).
+
+Credit: the handshake host and the UHID bridge follow P2GR's HID mode in Stijn
+Jacobs' CDJ-2000NXS2 emulator (cdj-nxs2-qemu PR #15, with two fixes by RaftTone:
+the descriptor request with bmRequestType 0x81, handshake reports named by byte 6);
+the frame layout and the hash recipe are Nikolaus Einhauser's (swiftb0y,
+CDJHidProtocol). Tests: `tests/test_hid_host.py` (stand-in decks, no QEMU).
 
 ## One QEMU at a time
 

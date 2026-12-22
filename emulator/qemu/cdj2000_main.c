@@ -28,11 +28,15 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "target/sh4/cpu.h"
+#include "hw/core/cpu.h"
+#include "accel/tcg/cpu-loop.h"
 #include "exec/tb-flush.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -47,9 +51,11 @@
 #include "hw/timer/tmu012.h"
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
+#include "system/cpus.h"
 #include "system/reset.h"
 #include "system/system.h"
 #include "chardev/char-fe.h"
+#include "exec/icount.h"
 
 #include "cdj2000_ata.h"
 #include "cdj2000_cosim.h"
@@ -62,6 +68,8 @@
 static bool cdj_nxs_profile;
 #include "cdj2000_input.h"
 #include "cdj2000_media_rate.h"
+#include "cdj2000_faults.h"
+#include "cdj_stress.h"
 #include "cdj2000_usb.h"
 #include "cdj2000_usbh.h"
 
@@ -1279,6 +1287,9 @@ static void cdj_dmac_run(CdjDmacState *dmac, unsigned index)
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, index, channel->sar,
                 channel->dar, channel->tcr, channel->chcr, channel->role);
     }
+    if (cdj_fault_hpi_dma(&channel->chcr, destination)) {
+        return;                 /* DE stays, TE never comes */
+    }
     if (channel->role == CDJ_DMA_PANEL_RX || channel->role == CDJ_DMA_PANEL_TX) {
         channel->armed = true;
         timer_mod(dmac->panel_timer,
@@ -1624,6 +1635,32 @@ static void cdj_dmac_usbh_done(void *opaque, unsigned index, uint32_t nr_bytes)
     }
 }
 
+/*
+ * The CPU's reset stops the DMAC as well (SH7764: DMAOR and every CHCR go to
+ * 0).  A panel exchange left in flight otherwise completed into the restarted
+ * MAIN; its handler (0x42470b2) sets the port bit the link task waits on to go
+ * low, and MAIN gave the GUI up after 10 s.
+ */
+static void cdj_dmac_reset(void *opaque)
+{
+    CdjDmacState *dmac = opaque;
+    unsigned i;
+
+    timer_del(dmac->panel_timer);
+    dmac->dmaor = 0;
+    memset(dmac->channel, 0, sizeof(dmac->channel));
+    dmac->panel_rx_pending = dmac->panel_tx_pending = false;
+    dmac->sdhi_dma_pending = dmac->dsp_dma_pending = false;
+    dmac->dma5_pending = dmac->usbh_dma_pending = false;
+    qemu_set_irq(dmac->sdhi_dma_irq, 0);
+    qemu_set_irq(dmac->dsp_dma_irq, 0);
+    for (i = 0; i < DMAC_CHANNELS; i++) {
+        if (dmac->channel_irq[i]) {
+            qemu_set_irq(dmac->channel_irq[i], 0);
+        }
+    }
+}
+
 static CdjDmacState *cdj_dmac_init(MemoryRegion *system, qemu_irq panel_rx,
                                    qemu_irq panel_tx, qemu_irq sdhi_dma,
                                    qemu_irq dsp_dma, qemu_irq dma5,
@@ -1658,6 +1695,7 @@ static CdjDmacState *cdj_dmac_init(MemoryRegion *system, qemu_irq panel_rx,
                              &dmac->iomem, 0, DMAC_SIZE);
     memory_region_add_subregion_overlap(system, P4ADDR(DMAC_BASE),
                                         &dmac->iomem_p4, 1);
+    qemu_register_reset(cdj_dmac_reset, dmac);
     return dmac;
 }
 
@@ -1705,6 +1743,9 @@ static void cdj_periph_write(void *opaque, hwaddr offset, uint64_t value,
     CdjPeriphState *periph = opaque;
     hwaddr address = PERIPH_P4_BASE + offset;
 
+    if (address == CDJ_CS3WCR) {
+        cdj_fault_cs3wcr(value);
+    }
     if (address == periph->last_write && value == periph->last_write_value) {
         periph->write_repeats++;
         return;
@@ -2009,7 +2050,14 @@ static uint64_t cdj_link_flag_read(void *opaque, hwaddr offset, unsigned size)
         if (flag->usb_power) {
             value |= USB_POWER_SENSE_BIT;
         }
+        /* The same bit is the USB STOP key's line, active low (0x28d3cc). */
+        if (cdj_fault_usb_stop_held()) {
+            value &= ~PANEL_PRESENT_BIT;
+        }
         return value;
+    }
+    if (offset == DSP_EVENT_REG - SOC_BLOCK_BASE && cdj_fault_hint_high()) {
+        return flag->reg[offset >> 1] | DSP_EVENT_BIT;
     }
     if (cdj_c6727_wires && offset == DSP_EVENT_REG - SOC_BLOCK_BASE) {
         uint32_t value = flag->reg[offset >> 1] & ~DSP_EVENT_BIT;
@@ -2031,6 +2079,44 @@ static uint64_t cdj_link_flag_read(void *opaque, hwaddr offset, unsigned size)
     return flag->reg[offset >> 1] | ((uint32_t)flag->reg[(offset >> 1) + 1] << 16);
 }
 
+/*
+ * The GUI board's reset line, bit 5 of the same port as LINK_FLAG_REG, active
+ * low.  The boot ROM makes the pin an output and raises it a few instructions
+ * later (0xa0000240), so the GUI starts with MAIN; after that only the link
+ * task touches it: after 2334 passes of 3 ms without an answer it holds the
+ * line low for one tick (0x42157a4).  CDJ_GUI_RESET=1 passes the edges to the
+ * GUI over the co-simulation.  The register reads 0 after a reset of MAIN, so
+ * that pulls the line too, as the pin does until the ROM raises it.
+ */
+#define GUI_RESET_BIT   0x0020
+
+static void cdj_gui_reset_line(uint16_t old, uint16_t value)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *env = getenv("CDJ_GUI_RESET");
+
+        on = env && !strcmp(env, "1") && !cdj_nxs_profile;
+    }
+    if (on && ((old ^ value) & GUI_RESET_BIT)) {
+        bool high = value & GUI_RESET_BIT;
+
+        fprintf(stderr, "cdj2000: GUI reset line %s at t=%.6f\n",
+                high ? "high" : "low",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+        cdj_cosim_gui_reset(high);
+    }
+}
+
+static void cdj_link_flag_reset(void *opaque)
+{
+    CdjLinkFlagState *flag = opaque;
+
+    cdj_gui_reset_line(flag->reg[(LINK_FLAG_REG - SOC_BLOCK_BASE) >> 1], 0);
+    memset(flag->reg, 0, sizeof(flag->reg));
+}
+
 static void cdj_link_flag_write(void *opaque, hwaddr offset, uint64_t value,
                                 unsigned size)
 {
@@ -2043,6 +2129,10 @@ static void cdj_link_flag_write(void *opaque, hwaddr offset, uint64_t value,
     if (cdj_nxs_profile && offset == DSP_RESET_REG - SOC_BLOCK_BASE) {
         old_dsp_reset = (flag->reg[offset >> 1] & DSP_RESET_BIT) != 0;
     }
+    if (offset == LINK_FLAG_REG - SOC_BLOCK_BASE) {
+        cdj_gui_reset_line(flag->reg[offset >> 1], value);
+    }
+    cdj_fault_port_write(SOC_BLOCK_BASE + offset, flag->reg[offset >> 1], value);
     flag->reg[offset >> 1] = value;
     if (size > 2) {
         flag->reg[(offset >> 1) + 1] = value >> 16;
@@ -3346,11 +3436,31 @@ static void cdj_link_cosim_poll(void *opaque)
     cdj_link_cosim_pump(opaque);
 }
 
+/* A reset of MAIN disarms its receiver and forgets what waited for it. */
+static void cdj_link_rx_reset(void *opaque)
+{
+    CdjLinkState *link = opaque;
+
+    link->control = link->buffer = 0;
+    link->rx_filled = link->queue_count = 0;
+    link->rx_pending = false;
+    cdj_link_cosim_backlog_len = 0;
+}
+
 static void cdj_link_cosim_request(void *opaque, const uint8_t *data,
                                    unsigned len)
 {
     CdjLinkState *link = opaque;
 
+    /*
+     * No receive was ever set up since MAIN's reset: on the board nobody
+     * listens and the message is gone.  Kept, it reached MAIN the moment the
+     * driver armed its first receive, and MAIN took no answer after that: a
+     * GUI speaks by itself after 10 s without a record.
+     */
+    if (!link->buffer) {
+        return;
+    }
     if (len > sizeof(cdj_link_cosim_backlog) - cdj_link_cosim_backlog_len) {
         warn_report_once("cdj2000: co-simulated requests overflowed the "
                          "backlog; the oldest are dropped");
@@ -4077,6 +4187,8 @@ struct CdjSdhiState {
     QEMUTimer *insert_timer;
     qemu_irq irq;
     QEMUTimer *data_timer;
+    QEMUBH *io_bh;                  /* card I/O handed to the main loop */
+    bool io_pending;                /* io_bh owes the armed block its I/O */
     /* CDJ_SD_READ_BPS and CDJ_READ_LOG; see cdj2000_media_rate.h. */
     CdjMediaRate rate;
     int64_t block_added_ns;         /* what the rate adds to the armed block */
@@ -4098,7 +4210,8 @@ struct CdjSdhiState {
  * the previous block was drained -- the SDHI has the one buffer, and the card
  * waits while it is full.  Never shorter than SDHI_XFER_NS, so a rate above
  * 512 bytes per 20 us (25.6 MB/s) changes nothing, and without a rate this is
- * the old delay exactly.  Writes are not limited.
+ * the old delay exactly.  Writes are not limited.  Stress mode's latency
+ * and stall for the command (cdj2000_media_rate.h) come on top, once.
  */
 static int64_t cdj_sdhi_block_ns(CdjSdhiState *s)
 {
@@ -4111,6 +4224,12 @@ static int64_t cdj_sdhi_block_ns(CdjSdhiState *s)
         if (rated > ns) {
             s->block_added_ns = rated - ns;
             ns = rated;
+        }
+        if (s->rate.stress) {
+            int64_t extra = cdj_media_stress_ns(&s->rate);
+
+            s->block_added_ns += extra;
+            ns += extra;
         }
     }
     return ns;
@@ -4201,6 +4320,7 @@ static void cdj_sdhi_command(CdjSdhiState *s, uint16_t cmd)
     s->buf_len = 0;
     s->buf_pos = 0;
     s->blocks_left = 0;
+    s->io_pending = false;
 
     /* A card the input channel took out answers nothing at all. */
     len = s->ejected ? 0 : sdbus_do_command(&s->sdbus, &request, response,
@@ -4236,7 +4356,7 @@ static void cdj_sdhi_command(CdjSdhiState *s, uint16_t cmd)
         s->multi = (cmd & SDHI_CMD_MULTI) != 0;
         s->blocks_left = s->multi && s->seccnt ? s->seccnt : 1;
         s->writing = (cmd & SDHI_CMD_READ) == 0;
-        if (!s->writing && s->rate.log) {
+        if (!s->writing && (s->rate.log || s->rate.stress)) {
             char what[16];
 
             /* Bit 6 is the firmware's own "application command" mark. */
@@ -4307,16 +4427,57 @@ static void cdj_sdhi_block_done(CdjSdhiState *s)
     }
 }
 
-/* A full block has been handed over; give it to the card and move on. */
-static void cdj_sdhi_flush_block(CdjSdhiState *s)
+/* The armed block's card I/O: read it into the buffer, or write it out. */
+static void cdj_sdhi_card_io_bh(void *opaque)
 {
+    CdjSdhiState *s = opaque;
     unsigned i;
 
+    if (!s->io_pending || !s->buf_len) {
+        return;                     /* a command, reset or eject came first */
+    }
+    s->io_pending = false;
+    if (!s->writing) {
+        cdj_sdhi_fill_block(s);
+        return;
+    }
     for (i = 0; i < s->buf_len; i++) {
         sdbus_write_byte(&s->sdbus, s->buf[i]);
     }
     s->buf_pos = 0;
     cdj_sdhi_block_done(s);
+}
+
+/*
+ * sd.c reads and writes the image with blk_pread()/blk_pwrite(), which poll
+ * the main AioContext until the request is done.  From the vCPU thread --
+ * MMIO and DMA, and under -icount every virtual-clock timer -- that poll runs
+ * beside the main loop's own poll of the same context, and it can miss the
+ * completion for good: the vCPU sleeps in aio_poll() holding the BQL with
+ * the request done, the main loop waits for the BQL, and the deck stops (a
+ * LINK partner then waits for it too).  Measured with a 65535-block CMD18
+ * and the guest polling RXRDY: under -icount it hung twice, 50 s and 85 s
+ * in; without -icount, where the timer runs on the main loop, it passed.
+ * So the vCPU thread leaves the I/O to a bottom half, which the main loop
+ * runs; on the main loop (no -icount, qtest) it happens at once, as before.
+ */
+static void cdj_sdhi_card_io(CdjSdhiState *s)
+{
+    s->io_pending = true;
+    if (qemu_in_vcpu_thread()) {
+        qemu_bh_schedule(s->io_bh);
+    } else {
+        cdj_sdhi_card_io_bh(s);
+    }
+}
+
+/* A full block has been handed over; give it to the card and move on. */
+static void cdj_sdhi_flush_block(CdjSdhiState *s)
+{
+    /* Busy until the card has it: no second TXRQ for the same buffer. */
+    s->info2 &= ~SDHI_INFO2_TXRQ;
+    cdj_sdhi_update_irq(s);
+    cdj_sdhi_card_io(s);
 }
 
 static uint16_t cdj_sdhi_read_halfword(CdjSdhiState *s, hwaddr offset)
@@ -4536,7 +4697,7 @@ static void cdj_sdhi_data_ready(void *opaque)
         s->info2 |= SDHI_INFO2_TXRQ;
         cdj_sdhi_update_irq(s);
     } else {
-        cdj_sdhi_fill_block(s);
+        cdj_sdhi_card_io(s);
     }
 }
 
@@ -4633,6 +4794,7 @@ static bool cdj_sdhi_medium(void *opaque, int present, bool *now_in,
         s->ejected = true;
         s->inserted = false;
         s->buf_len = s->buf_pos = s->blocks_left = 0;
+        s->io_pending = false;
     } else if (present == 1 && (s->ejected || !s->inserted)) {
         timer_del(s->insert_timer);
         s->ejected = false;
@@ -4651,6 +4813,7 @@ static void cdj_sdhi_reset(DeviceState *dev)
     s->info1 = 0;
     s->info2 = 0;
     s->buf_len = s->buf_pos = s->blocks_left = 0;
+    s->io_pending = false;
     s->multi = false;
     s->writing = false;
     s->stop = 0;
@@ -4683,6 +4846,7 @@ static void cdj_sdhi_realize(DeviceState *dev, Error **errp)
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, dev, "sd-bus");
     s->insert_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_sdhi_insert, s);
     s->data_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_sdhi_data_ready, s);
+    s->io_bh = qemu_bh_new(cdj_sdhi_card_io_bh, s);
     cdj_media_rate_init(&s->rate, "sd", "CDJ_SD_READ_BPS");
 }
 
@@ -4843,7 +5007,7 @@ static bool cdj_sdhi_dma_write(unsigned nr_bytes, const uint8_t *buffer)
     CdjSdhiState *s = cdj_sdhi_singleton;
     unsigned i;
 
-    if (s == NULL || s->buf_len == 0 || !s->writing) {
+    if (s == NULL || s->buf_len == 0 || !s->writing || s->io_pending) {
         return false;
     }
     for (i = 0; i < nr_bytes && s->buf_pos < s->buf_len; i++) {
@@ -4903,6 +5067,7 @@ static void cdj_link_board_init(MemoryRegion *system, struct intc_desc *intc)
     memory_region_init_io(&flag->iomem, NULL, &cdj_link_flag_ops, flag,
                           "cdj2000.soc-block", SOC_BLOCK_SIZE);
     memory_region_add_subregion(system, SOC_BLOCK_BASE, &flag->iomem);
+    qemu_register_reset(cdj_link_flag_reset, flag);
 
     /*
      * One link, two halves.  0xff401000 receives the GUI's 48-byte requests
@@ -4923,6 +5088,7 @@ static void cdj_link_board_init(MemoryRegion *system, struct intc_desc *intc)
     tx->done_irq = intc->irqs[CDJ_INTC_LINK_DONE];
     tx->rx_peer = rx;           /* MAIN's answers pace the receive FIFO */
     cdj_cosim_init(cdj_link_cosim_request, cdj_link_cosim_poll, rx);
+    qemu_register_reset(cdj_link_rx_reset, rx);
     cdj_console_init(system, serial_hd(2), intc->irqs[CDJ_INTC_SCIF_RX],
                      intc->irqs[CDJ_INTC_SCIF_TX]);
 }
@@ -5252,6 +5418,381 @@ static void cdj_sdram_fill(MemoryRegion *sdram, uint64_t size)
     }
 }
 
+/*
+ * CDJ_STRESS=light|heavy and CDJ_STRESS_SEED (cdj_stress.h).  Runs before any
+ * device reads its environment, so a preset reaches each of them exactly as
+ * if it had been set; a knob that is set is left alone.  A typo stops the
+ * board: a stress run that quietly ran without stress reads like a clean one.
+ */
+static void cdj_stress_setup(void)
+{
+    static const char *const names[] = { "off", "light", "heavy" };
+    const char *spec = getenv("CDJ_STRESS");
+    const char *seed = getenv("CDJ_STRESS_SEED");
+    int level = cdj_stress_level(spec);
+    g_autoptr(GString) line = g_string_new(NULL);
+    const char *knob;
+    unsigned i;
+
+    if (level < 0) {
+        error_report("cdj2000: CDJ_STRESS: not off, light or heavy: %s", spec);
+        exit(1);
+    }
+    if (seed && *seed && !cdj_stress_u64(seed, &cdj_stress_seed)) {
+        error_report("cdj2000: CDJ_STRESS_SEED: not a decimal number: %s",
+                     seed);
+        exit(1);
+    }
+    if (!level) {
+        return;
+    }
+    for (i = 0; (knob = cdj_stress_knob(i)); i++) {
+        const char *set = getenv(knob);
+        const char *preset = cdj_stress_preset(level, knob);
+
+        if (set && *set) {
+            g_string_append_printf(line, " %s=%s", knob, set);
+        } else if (preset) {
+            g_setenv(knob, preset, TRUE);
+            g_string_append_printf(line, " %s=%s (preset)", knob, preset);
+        }
+    }
+    fprintf(stderr, "cdj2000-stress: %s, seed %" PRIu64 ":%s\n", names[level],
+            cdj_stress_seed, line->str);
+}
+
+/*
+ * CDJ_MAIN_STALL=EVERY_US:MAX_US -- MAIN loses the CPU now and then.
+ *
+ * Under -icount MAIN gets the same nanoseconds for every instruction, with
+ * no cache miss, no bus wait and no DMA taking the bus, so its tasks and
+ * interrupt handlers keep a timing a loaded deck does not.  Every 1..2*EVERY
+ * us of guest time this moves the virtual clock 1..MAX us ahead with no
+ * instruction executed: the RTOS tick, the DSP, the media and the GUI link
+ * go on, and MAIN finds their interrupts pending and its tasks late, as
+ * after a stretch of the CPU stalled.  It is the step QEMU itself takes when
+ * an idle vCPU under "-icount sleep=off" skips to its next timer
+ * (patches/qemu-icount-advance.patch), so guest time stays monotonic and
+ * timers fire in order.  A delayed tick interrupt alone was the other
+ * candidate; it leaves every task's CPU budget untouched, which is the part
+ * a busy bus takes away.  Without -icount the virtual clock is the host's
+ * and already jitters with the host; the setting is ignored with a warning.
+ * Draws come from the "main" stream of CDJ_STRESS_SEED, so the same seed
+ * stalls at the same guest times.  A summary goes to stderr every 10 s.
+ *
+ * A stall waits, in steps of 10 us, until MAIN could take an interrupt of
+ * the highest level (SR.BL clear and IMASK below 15).  A deck loses time
+ * there too, to interrupts and to the bus, but it does not stretch a
+ * section the firmware runs fully masked by milliseconds: that section is
+ * a few instructions on the real CPU, and a stall inside it made a state
+ * the hardware cannot reach (an exception handler or a critical section
+ * lasting a millisecond).  CDJ_MAIN_STALL=EVERY_US:MAX_US:any stalls
+ * anywhere, as the first version did.
+ */
+typedef struct CdjMainStall {
+    QEMUTimer *timer;
+    CdjStressRng rng;
+    uint64_t every_ns, max_ns;
+    uint64_t count, deferred;
+    int64_t stolen_ns, report_ns;
+    bool anywhere;
+    CPUSH4State *env;
+} CdjMainStall;
+
+#define MAIN_STALL_RETRY_NS 10000
+
+static void cdj_main_stall_tick(void *opaque)
+{
+    CdjMainStall *m = opaque;
+    int64_t ns, now;
+
+    if (!m->anywhere && ((m->env->sr >> SR_BL & 1)
+                         || (m->env->sr & 0xf0) == 0xf0)) {
+        m->deferred++;
+        timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                            + MAIN_STALL_RETRY_NS);
+        return;
+    }
+    ns = cdj_stress_range(&m->rng, 1, m->max_ns);
+    icount_advance(ns);
+    m->count++;
+    m->stolen_ns += ns;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now >= m->report_ns) {
+        fprintf(stderr, "cdj2000-stress: main t=%.3f: %" PRIu64 " stalls, "
+                "%.3f s of %.3f stalled, %" PRIu64 " deferred while masked\n",
+                now / 1e9, m->count, m->stolen_ns / 1e9, now / 1e9,
+                m->deferred);
+        m->report_ns = now + 10 * NANOSECONDS_PER_SECOND;
+    }
+    timer_mod(m->timer, now + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
+}
+
+static void cdj_main_stall_init(SuperHCPU *cpu)
+{
+    const char *env = getenv("CDJ_MAIN_STALL");
+    g_autofree char *spec = g_strdup(env ? env : "");
+    size_t len = strlen(spec);
+    bool anywhere = len > 4 && !strcmp(spec + len - 4, ":any");
+    uint64_t every_us, max_us;
+    CdjMainStall *m;
+
+    if (!*spec) {
+        return;
+    }
+    if (anywhere) {
+        spec[len - 4] = '\0';
+    }
+    if (!cdj_stress_pair(spec, &every_us, &max_us)) {
+        error_report("cdj2000: CDJ_MAIN_STALL: not EVERY_US:MAX_US[:any]: %s",
+                     env);
+        exit(1);
+    }
+    if (!every_us || !max_us) {
+        return;
+    }
+    if (!icount_enabled()) {
+        warn_report("cdj2000: CDJ_MAIN_STALL needs -icount (boot_vm --cosim); "
+                    "ignored");
+        return;
+    }
+    m = g_new0(CdjMainStall, 1);
+    m->every_ns = every_us * 1000;
+    m->max_ns = max_us * 1000;
+    m->anywhere = anywhere;
+    m->env = &cpu->env;
+    cdj_stress_rng_init(&m->rng, cdj_stress_seed, "main");
+    m->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cdj_main_stall_tick, m);
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                        + cdj_stress_range(&m->rng, 1, 2 * m->every_ns));
+    fprintf(stderr, "cdj2000-stress: main stalls 1..%" PRIu64 " us every "
+            "1..%" PRIu64 " us of guest time, %s (CDJ_MAIN_STALL, seed %"
+            PRIu64 ")\n", max_us, 2 * every_us,
+            anywhere ? "anywhere" : "never while fully masked",
+            cdj_stress_seed);
+}
+
+/*
+ * CDJ_REPORT=1: at exit, every RTOS task's stack and how deep it went.
+ *
+ * The application in SDRAM holds one static record per task: {attribute, ?,
+ * entry, priority, stack size, stack base, name pointer}.  The RTOS fills a new
+ * task's stack with a byte of its own (the task id), so the lowest word that
+ * lost the fill is the deepest point the task reached in the run.  Some stacks
+ * start with "StackCheckArea", which the firmware's own checker compares.  The
+ * records are found by scanning, so a modified image is covered as the stock.
+ */
+static MemoryRegion *cdj_stack_sdram;
+static Notifier cdj_stack_exit;
+
+typedef struct CdjTask {
+    uint32_t base, len;             /* the stack, physical */
+    char name[41];
+} CdjTask;
+
+/* The NUL-terminated printable name at a P0/P1/P2 pointer, or NULL. */
+static const char *cdj_stack_name(const uint8_t *ram, uint64_t size,
+                                  uint32_t ptr)
+{
+    uint64_t o = (uint64_t)(ptr & 0x1fffffff) - SDRAM_BASE;
+    unsigned n;
+
+    for (n = 0; n <= 40 && o + n < size; n++) {
+        uint8_t c = ram[o + n];
+
+        if (c == 0) {
+            return n >= 2 ? (const char *)ram + o : NULL;
+        }
+        if (c < 32 || c >= 127) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* The task records in SDRAM, each stack once; how many were found. */
+static unsigned cdj_task_scan(const uint8_t *ram, uint64_t size,
+                              CdjTask *out, unsigned max)
+{
+    unsigned n = 0, i;
+    uint64_t at;
+
+    for (at = 0; at + 28 <= size && n < max; at += 4) {
+        uint32_t entry = ldl_le_p(ram + at + 8) & 0x1fffffff;
+        uint32_t prio = ldl_le_p(ram + at + 12);
+        uint32_t len = ldl_le_p(ram + at + 16);
+        uint32_t base = ldl_le_p(ram + at + 20) & 0x1fffffff;
+        const char *name;
+
+        if (len < 0x100 || len > 0x20000 || (len & 3) || (base & 3) ||
+            prio >= 64 || (entry & 1) ||
+            entry < SDRAM_BASE || entry >= SDRAM_BASE + size ||
+            base < SDRAM_BASE || base + len > SDRAM_BASE + size) {
+            continue;
+        }
+        name = cdj_stack_name(ram, size, ldl_le_p(ram + at + 24));
+        if (!name) {
+            continue;
+        }
+        for (i = 0; i < n && out[i].base != base; i++) {
+        }
+        if (i < n) {
+            continue;               /* a copy of a record already found */
+        }
+        out[n].base = base;
+        out[n].len = len;
+        pstrcpy(out[n].name, sizeof(out[n].name), name);
+        n++;
+    }
+    return n;
+}
+
+static void cdj_stack_report(Notifier *n, void *data)
+{
+    const uint8_t *ram = memory_region_get_ram_ptr(cdj_stack_sdram);
+    uint64_t size = memory_region_size(cdj_stack_sdram);
+    static CdjTask task[512];
+    unsigned ntask = cdj_task_scan(ram, size, task, ARRAY_SIZE(task)), t;
+
+    for (t = 0; t < ntask; t++) {
+        const char *name = task[t].name;
+        uint32_t base = task[t].base, len = task[t].len;
+        unsigned counts[256] = { 0 };
+        uint32_t fill, w, off, run, used;
+        bool check;
+
+        /* The fill: the most common nonzero word of one repeated byte. */
+        for (off = 0; off < len; off += 4) {
+            w = ldl_le_p(ram + base - SDRAM_BASE + off);
+            if (w && w == (w & 0xff) * 0x01010101u) {
+                counts[w & 0xff]++;
+            }
+        }
+        fill = 1;
+        for (w = 2; w < 256; w++) {
+            if (counts[w] > counts[fill]) {
+                fill = w;
+            }
+        }
+        check = !memcmp(ram + base - SDRAM_BASE, "StackCheckArea", 14);
+        if (counts[fill] < 2) {
+            info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                        "used     - (no fill)%s", name, base, len,
+                        check ? "  StackCheckArea ok" : "");
+            continue;
+        }
+        /* Below the fill only the check area and zeros; the run is intact. */
+        for (off = 0; ldl_le_p(ram + base - SDRAM_BASE + off) !=
+                      fill * 0x01010101u; off += 4) {
+        }
+        for (run = off; run < len &&
+             ldl_le_p(ram + base - SDRAM_BASE + run) == fill * 0x01010101u;
+             run += 4) {
+        }
+        used = len - run;
+        info_report("cdj2000-main: stack %-24s base %#010x size %5u "
+                    "used %5u left %5u fill %02x%s", name, base, len, used,
+                    run, fill, check ? "  StackCheckArea ok" : "");
+    }
+    if (ntask == 0) {
+        info_report("cdj2000-main: stack: no task records in SDRAM");
+    }
+}
+
+/*
+ * The task whose stack holds `sp`, NULL if none (an interrupt stack, or no
+ * application yet).  The records are scanned again on a miss, at most once a
+ * guest second, so a task started later is found.
+ */
+static const CdjTask *cdj_task_of(uint32_t sp)
+{
+    static CdjTask task[512];
+    static unsigned ntask;
+    static int64_t scanned = -NANOSECONDS_PER_SECOND;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned pass, i;
+
+    sp &= 0x1fffffff;
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < ntask; i++) {
+            if (sp > task[i].base && sp <= task[i].base + task[i].len) {
+                return &task[i];
+            }
+        }
+        if (pass || !cdj_stack_sdram || now - scanned < NANOSECONDS_PER_SECOND) {
+            break;
+        }
+        scanned = now;
+        ntask = cdj_task_scan(memory_region_get_ram_ptr(cdj_stack_sdram),
+                              memory_region_size(cdj_stack_sdram), task,
+                              ARRAY_SIZE(task));
+    }
+    return NULL;
+}
+
+/* An SH-4 call ends 4 bytes before its return address: JSR, BSR or BSRF. */
+static bool cdj_is_return_address(CPUState *cs, uint32_t ra)
+{
+    uint8_t b[2];
+    uint16_t op;
+
+    if ((ra & 1) || ra < 4 || cpu_memory_rw_debug(cs, ra - 4, b, 2, false)) {
+        return false;
+    }
+    op = lduw_le_p(b);
+    return (op & 0xf0ff) == 0x400b || (op & 0xf000) == 0xb000 ||
+           (op & 0xf0ff) == 0x0003;
+}
+
+void cdj_main_caller(CdjCaller *c)
+{
+    CPUState *cs = current_cpu;
+    CPUSH4State *env;
+    uint64_t data[8] = { 0 };
+    const CdjTask *t;
+    uint32_t sp, top, w;
+    uint8_t b[4];
+
+    memset(c, 0, sizeof(*c));
+    pstrcpy(c->task, sizeof(c->task), "-");
+    if (!cs) {
+        return;                     /* not a CPU access: qtest, a DMA */
+    }
+    env = &SUPERH_CPU(cs)->env;
+    if (cpu_unwind_state_data(cs, cs->mem_io_pc, data)) {
+        c->pc = data[0];
+    }
+    c->pr = env->pr;
+    sp = env->gregs[15];
+    c->sp = sp;
+    t = cdj_task_of(sp);
+    top = sp + 2048;
+    if (t) {
+        pstrcpy(c->task, sizeof(c->task), t->name);
+        top = sp + (t->base + t->len - (sp & 0x1fffffff));
+    }
+    /*
+     * Saved return addresses on the stack, PR apart: the 3 nearest (the
+     * driver) and the 5 outermost (the code that asked for the read).
+     */
+    for (; sp < top; sp += 4) {
+        if (cpu_memory_rw_debug(cs, sp, b, 4, false)) {
+            break;
+        }
+        w = ldl_le_p(b);
+        if (w == c->pr || (c->ncalls && w == c->calls[c->ncalls - 1]) ||
+            !cdj_is_return_address(cs, w)) {
+            continue;
+        }
+        if (c->ncalls == ARRAY_SIZE(c->calls)) {
+            memmove(c->calls + 3, c->calls + 4, 4 * sizeof(c->calls[0]));
+            c->ncalls--;
+            c->skipped++;
+        }
+        c->calls[c->ncalls++] = w;
+    }
+}
+
 static void cdj2000_main_init(MachineState *machine)
 {
     MemoryRegion *system = get_system_memory();
@@ -5263,15 +5804,20 @@ static void cdj2000_main_init(MachineState *machine)
 #ifdef _WIN32
     cdj_host_timer_resolution();
 #endif
-    ssize_t loaded;
+    g_autofree uint8_t *image = NULL;
 
+    cdj_stress_setup();
     cdj_nxs_profile = !strcmp(object_get_typename(OBJECT(machine)), MACHINE_TYPE_NAME("cdj2000nxs-main"));
     cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
+    cdj_main_stall_init(cpu);
 
     memory_region_init_ram(sdram, NULL, "cdj2000.sdram", machine->ram_size,
                            &error_fatal);
     cdj_sdram_fill(sdram, machine->ram_size);
     memory_region_add_subregion(system, SDRAM_BASE, sdram);
+    cdj_stack_sdram = sdram;
+    cdj_stack_exit.notify = cdj_stack_report;
+    cdj_add_exit_report(&cdj_stack_exit);
 
     /*
      * Word-wide device, so the unlock addresses are the usual 0x555/0x2aa and
@@ -5299,6 +5845,7 @@ static void cdj2000_main_init(MachineState *machine)
     }
 
     cdj_periph_init(system);
+    cdj_faults_init(system, cdj_nxs_profile);
     if (cdj_nxs_profile) {
         cdj_nxs_iic_init(system);
     }
@@ -5314,27 +5861,21 @@ static void cdj2000_main_init(MachineState *machine)
                      "(firmware/main-firmware.bin)");
         exit(1);
     }
-    loaded = load_image_targphys(firmware, ROM_BASE, ROM_SIZE, NULL);
-    if (loaded < 0) {
+    /*
+     * Written into the part once.  As ROM blobs (load_image_targphys) QEMU
+     * puts them back at every machine reset, and a restart of MAIN would undo
+     * what the firmware wrote.  A blank NOR part reads 0xff: the settings
+     * sectors at 0x3e0000 and whatever else the image does not cover.
+     */
+    image = g_malloc(ROM_SIZE);
+    memset(image, 0xff, ROM_SIZE);
+    if (get_image_size(firmware, NULL) > ROM_SIZE
+        || load_image_size(firmware, image, ROM_SIZE) <= 0) {
         error_report("cdj2000-main: cannot load '%s'", firmware);
         exit(1);
     }
-    /*
-     * A blank NOR part reads 0xff, and the ROM loader leaves whatever the
-     * image does not cover at zero.  The application erases the settings
-     * sectors at 0x3e0000 itself before it uses them, so it never noticed;
-     * the loader's recovery run does not touch them and dumped zeros where
-     * the part would give 0xff (update-24).  Fill the remainder as a second
-     * ROM blob so both firmwares see a blank part from reset onwards.
-     */
-    if (loaded < ROM_SIZE) {
-        void *blank = g_malloc(ROM_SIZE - loaded);
-
-        memset(blank, 0xff, ROM_SIZE - loaded);
-        rom_add_blob_fixed("cdj2000.flash-blank", blank, ROM_SIZE - loaded,
-                           ROM_BASE + loaded);
-        g_free(blank);
-    }
+    address_space_write_rom(&address_space_memory, ROM_BASE,
+                            MEMTXATTRS_UNSPECIFIED, image, ROM_SIZE);
 
     reset = g_new0(CdjResetState, 1);
     reset->cpu = cpu;
